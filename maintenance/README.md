@@ -16,7 +16,7 @@ the confirmed plan, including the organization, plugin, retained scope and
 uninstall, and records its exact hash in `fp_retained.contacts_purge_grant`.
 A held scope remains unavailable for purge.
 
-Run the existing `components/deploy/data-owner/purge.sh` using the maintenance
+Run the platform's existing `components/deploy/data-owner/purge.sh` using the maintenance
 login over verified PostgreSQL TLS and the protected receipt signing key.
 Submit the resulting receipt to Registry. A failed signing step can safely
 retry the worker. A subsequent installation after completed purge uses a new

@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Build a throwaway signed Contacts manifest from the current sources, validate it against the platform schema and
-# check that Contacts provides recipient lookup and CardDAV through its personal route.
+# check that Contacts provides recipient lookup and CardDAV through its personal route. The schema comes from
+# FP_PLATFORM_DIR, the platform checkout tests/compat.sh fetches.
 set -euo pipefail
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
-dist=${FP_TEST_DIST:-$PWD/components/contacts-starter/dist}
-docker run --rm --network bridge -v "$PWD/components/contacts-starter:/contacts:ro" -v "$PWD/contracts:/contracts:ro" \
+cd "$(dirname "$0")/.."
+platform=$(cd "${FP_PLATFORM_DIR:?Set FP_PLATFORM_DIR to a platform checkout, or run bash tests/compat.sh}" && pwd)
+dist=${FP_TEST_DIST:?Set FP_TEST_DIST to the built module}
+docker run --rm --network bridge -v "$PWD:/contacts:ro" -v "$platform/contracts:/contracts:ro" \
     -v "$dist:/dist:ro" "$python" sh -ec '
-    pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /contracts/conformance/requirements.lock >/dev/null
+    pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /contacts/tests/manifest-requirements.lock >/dev/null
     work=$(mktemp -d); mkdir -p "$work/operator" "$work/ca" "$work/packages"
     openssl genpkey -algorithm ED25519 -out "$work/ca/calendar-publisher.key"
     public=$(openssl pkey -in "$work/ca/calendar-publisher.key" -pubout -outform DER | tail -c 32 | base64 | tr "+/" "-_" | tr -d "=")
