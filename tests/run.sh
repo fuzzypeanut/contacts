@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
+# Disposable Contacts verification: the real Authorization service and PostgreSQL over TLS. Synthetic data only.
+# Run it through tests/compat.sh, which fetches the platform pinned in compat/suite.json (FP_PLATFORM_DIR:
+# Authorization, the PostgreSQL deployment and the Identity sharing stub) and builds the images.
 set -euo pipefail
-root=$(mktemp -d /tmp/fp-contacts-test.XXXXXXXX)
+cd "$(dirname "$0")/.."
+platform=$(cd "${FP_PLATFORM_DIR:?Set FP_PLATFORM_DIR to a platform checkout, or run bash tests/compat.sh}" && pwd)
+root=$(mktemp -d "${TMPDIR:-/tmp}/fp-contacts-test.XXXXXXXX")
 project="fp-contacts-$(basename "$root" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
 export FP_SECRETS_DIR="$root"
 postgres=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
-authorization=${FP_TEST_AUTHORIZATION_IMAGE:-fuzzypeanut-authorization:controlled-0004}
-contacts=${FP_TEST_CONTACTS_IMAGE:-fuzzypeanut-contacts:starter}
-compose() { docker compose -p "$project" -f components/deploy/compose.yaml -f components/deploy/tests/compose.test.yaml "$@"; }
+authorization=${FP_TEST_AUTHORIZATION_IMAGE:?Set FP_TEST_AUTHORIZATION_IMAGE, or run bash tests/compat.sh}
+contacts=${FP_TEST_CONTACTS_IMAGE:?Set FP_TEST_CONTACTS_IMAGE, or run bash tests/compat.sh}
+compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
 cleanup() {
     docker rm -f "$project-contacts" "$project-authorization" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
@@ -15,11 +20,11 @@ cleanup() {
     rmdir "$root"
 }
 trap cleanup EXIT
-docker run --rm --network none -v "$root:/fixtures" -v "$PWD/components/deploy/tests:/tests:ro" \
+docker run --rm --network none -v "$root:/fixtures" -v "$platform/components/deploy/tests:/tests:ro" \
     --entrypoint sh "$postgres" /tests/make-fixtures.sh
 fixture() {
     docker run --rm --network "${project}_postgres" --user 999:999 -v "$root/client:/fixture" \
-        -v "$PWD/components/contacts-starter/tests:/tests:ro" "$python" python -B /tests/crud.py "$@"
+        -v "$PWD/tests:/tests:ro" "$python" python -B /tests/crud.py "$@"
 }
 compose up -d --wait postgres
 fixture prepare
@@ -35,8 +40,9 @@ run_authority workload-key admit contacts-test fixture-issuer /fixture/issuer.pu
 # The Contacts workload signs recipient-directory requests with its readiness key.
 run_authority workload-key admit contacts-test "fp.workload.$(printf '%064d' 0)" /fixture/readiness.pub
 for org in org-first org-second org-legacy; do run_authority install-policy contacts-test "$org" 0 "/fixture/policy-$org"; done
-source components/deploy/tests/sharing-identity-stub.sh
-start_sharing_identity "$root" "$project" "${project}_postgres" "$postgres" "$python"
+source "$platform/components/deploy/tests/sharing-identity-stub.sh"
+# The stub mounts its script from the platform checkout ($PWD-relative), so start it from there.
+(cd "$platform" && start_sharing_identity "$root" "$project" "${project}_postgres" "$postgres" "$python")
 docker run -d --name "$project-authorization" --network "${project}_postgres" --network-alias fp-client \
     --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/authorization-runtime \
     -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
