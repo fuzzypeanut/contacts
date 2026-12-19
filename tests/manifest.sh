@@ -16,17 +16,33 @@ docker run --rm --network bridge -v "$PWD:/contacts:ro" -v "$platform/contracts:
     printf "{\"org.fuzzypeanut.fixture-key\":{\"publisher\":\"org.fuzzypeanut\",\"namespace\":\"org.fuzzypeanut\",\"status\":\"active\",\"public_key\":\"%s\"}}" "$public" > "$work/trust.json"
     printf "fixture-oci-manifest" > "$work/image"; digest=$(sha256sum "$work/image" | cut -d" " -f1); cp "$work/image" "$work/packages/$digest"
     python -B /contacts/package.py "$work" "localhost/fuzzypeanut-contacts@sha256:$digest" /dist/main.js "$work/trust.json"
-    python -B - "$work/operator/contacts-manifest.json" <<PY
+    # The release manifest (plugin.json, signed by tools/package.py) must declare exactly what the owner-dev
+    # package.py builds; only the image repository and the signature differ.
+    python -B /contacts/tools/package.py package --image "ghcr.io/fuzzypeanut/contacts@sha256:$digest" \
+        --frontend /dist/main.js --version 1.0.0-dev.27 --key "$work/ca/calendar-publisher.key" \
+        --key-id org.fuzzypeanut.fixture-key --out "$work/release"
+    openssl pkey -in "$work/ca/calendar-publisher.key" -pubout -out "$work/publisher.pem"
+    python -B /contacts/tools/package.py verify --package "$work/release" --public-key "$work/publisher.pem"
+    python -B - "$work/operator/contacts-manifest.json" "$work/release/manifest.json" <<PY
 import json, sys
 from jsonschema import Draft202012Validator
 schema = json.load(open("/contracts/plugin-manifest.schema.json"))
 manifest = json.load(open(sys.argv[1]))
-errors = sorted(Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER).iter_errors(manifest), key=lambda e: e.path)
-for error in errors: print("SCHEMA", list(error.path), error.message[:200])
-assert not errors
+release = json.load(open(sys.argv[2]))
+def comparable(value):
+    value = json.loads(json.dumps(value))
+    value["integrity"].pop("signature")
+    value["services"][0]["image"].pop("repository")
+    return value
+assert comparable(release) == comparable(manifest), "plugin.json differs from package.py"
+print("PASS plugin.json, signed by tools/package.py, declares exactly what package.py builds")
+for candidate in (manifest, release):
+    errors = sorted(Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER).iter_errors(candidate), key=lambda e: e.path)
+    for error in errors: print("SCHEMA", list(error.path), error.message[:200])
+    assert not errors
 assert manifest["publisher"] == "org.fuzzypeanut" and manifest["id"].startswith("org.fuzzypeanut.") \
     and "org.example" not in json.dumps(manifest), (manifest["publisher"], manifest["id"])  # PRD 0040 R-12
-print("PASS signed Contacts manifest validates against the platform manifest schema")
+print("PASS both signed Contacts manifests validate against the platform manifest schema")
 assert manifest["dependencies"] == [], manifest["dependencies"]
 route = manifest["registrations"]["routes"][0]
 provided = {c["id"]: c for c in manifest["capabilities"]["provided"]}

@@ -31,3 +31,28 @@ Contacts rechecks the Gateway's delegated request through the official Rust Auth
 [API contract](contacts.openapi.json) · [Owner-dev access](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/components/deploy/owner-dev.md) · [PRD 0005](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0005-conformance-plugin.md)
 
 Use the existing signed bundle and Registry operator workflow for package verification. [Retained-data maintenance](maintenance/README.md)
+
+## Releasing
+
+A release is a signed package plus a signed source tree (`index.json` and `blobs/sha256/`) that installations add
+to install Contacts from (platform contract
+[sources v1](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/contracts/sources/v1.md)). `plugin.json` is the
+manifest; `tools/package.py` fills its digests and signs it, and `tests/manifest.sh` checks that it declares
+exactly what the owner-dev `package.py` builds. All steps are in `tools/release.sh`, run by
+`.github/workflows/release.yml`:
+
+- On every pull request and push to `main`, a dry run: the workload image is built natively for linux/amd64 and
+  linux/arm64 (static musl, scratch) with SBOM and provenance, and Trivy fails on any HIGH or CRITICAL finding
+  except owner-approved, unexpired entries in `tools/trivy-exceptions.txt` (the log lists suppressed findings).
+  Then, with test-only keys made in the job and a throwaway local registry, both architectures are merged into one
+  image index with notice and Trivy referrers, the module is built (`Web.Dockerfile`), and two releases are
+  signed, verified and written as a source tree, the second carrying the first forward. The result is kept as a
+  workflow artifact.
+- The `install` job, on AMD64 and ARM64, installs the platform pinned in `compat/suite.json` with its own
+  installer, which installs its own build of Contacts. In the Shells it stores a contact, uninstalls that Contacts
+  with its data retained, adds the dry-run source and publisher and installs Contacts from it through PRD 0031's
+  sources path. The released Contacts must answer through the Gateway with the retained contact and mount in the
+  workspace (`tests/install.sh`, `tests/install-browser.mjs`).
+- A `v*` tag would publish the image to GHCR, the source to GitHub Pages and a GitHub release. Nothing is
+  published before the official beta (PRD 0052 D-3): no tag, key, secret or Pages site exists yet. The release
+  skill (`.claude/skills/release/SKILL.md`) lists the owner's steps for then.

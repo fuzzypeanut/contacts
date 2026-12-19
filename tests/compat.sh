@@ -129,8 +129,9 @@ done
 echo "PASS $count compatibility regression tests"
 
 echo
-echo "NOT RUN installation of a released Contacts by a released platform (Registry admission, controller reconcile):"
-echo "        neither has published a release yet (PRD 0040, PRD 0052 R-5 and R-6)."
+echo "NOT RUN here: installation of Contacts through Registry admission and the controller. The Release workflow's"
+echo "        install job does that with a dry-run release on the pinned platform (tests/install.sh); no release of"
+echo "        Contacts or the platform is published yet (PRD 0040, PRD 0052 D-3, R-6)."
 echo "NOT RUN the browser suites (tests/browser.mjs, tests/browser-sharing.mjs): they need the signed Shell and"
 echo "        still run from the platform repository until PRD 0052 R-6 (compat/README.md)."
 printf '\nCompatibility checks (%s) passed against platform %s (%s).\n' "$suites" "$commit" "$mode"
