@@ -1,0 +1,123 @@
+{
+  "schemaVersion": "1.0.0",
+  "id": "org.fuzzypeanut.contacts",
+  "name": "Contacts",
+  "description": "A personal address book for names, email addresses and telephone numbers.",
+  "publisher": "org.fuzzypeanut",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "category": "application",
+  "platform": ">=1.0.0 <2.0.0",
+  "sdks": {
+    "rust": ">=0.1.0 <0.2.0",
+    "typescript": ">=0.1.0 <0.2.0"
+  },
+  "dependencies": [],
+  "capabilities": {
+    "provided": [
+      {
+        "id": "org.fuzzypeanut.contacts.lookup",
+        "version": "1.0.0",
+        "route": "personal",
+        "contract": {
+          "path": "/contact-suggestions.openapi.json",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      },
+      {
+        "id": "org.fuzzypeanut.contacts.carddav",
+        "version": "1.0.0",
+        "route": "personal",
+        "contract": {
+          "path": "/contacts.openapi.json",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      }
+    ],
+    "consumed": []
+  },
+  "permissions": {
+    "definitions": [
+      {
+        "id": "org.fuzzypeanut.contacts.personal",
+        "description": "View and manage your own contacts in this organization"
+      }
+    ],
+    "requests": [
+      {
+        "id": "org.fuzzypeanut.contacts.personal",
+        "optional": false
+      }
+    ]
+  },
+  "services": [
+    {
+      "id": "api",
+      "image": {
+        "repository": "ghcr.io/fuzzypeanut/contacts",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "port": 8080,
+      "health": {
+        "liveness": {"path": "/health", "timeoutSeconds": 2, "periodSeconds": 10},
+        "readiness": {"path": "/health", "timeoutSeconds": 2, "periodSeconds": 10}
+      },
+      "resources": {
+        "cpuMillis": 250,
+        "memoryMiB": 128
+      },
+      "storage": {
+        "database": true
+      },
+      "migration": {
+        "targetRevision": "0014",
+        "mode": "expand"
+      }
+    }
+  ],
+  "frontend": {
+    "entrypoint": "/main.js",
+    "mountApi": ">=1.0.0 <2.0.0",
+    "assets": [
+      {"path": "/main.js", "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+    ]
+  },
+  "registrations": {
+    "routes": [
+      {
+        "id": "personal",
+        "prefix": "/api/v1/plugins/org.fuzzypeanut.contacts",
+        "service": "api",
+        "methods": ["GET", "POST", "PUT", "DELETE"],
+        "permission": "org.fuzzypeanut.contacts.personal",
+        "contract": {
+          "path": "/contacts.openapi.json",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      }
+    ],
+    "resourceTypes": [],
+    "extensionPoints": [
+      {
+        "id": "org.fuzzypeanut.contacts.contact-actions",
+        "version": "1.0.0",
+        "contract": {
+          "path": "/contact-actions.schema.json",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      }
+    ]
+  },
+  "events": {
+    "published": [],
+    "subscribed": []
+  },
+  "upgrade": {
+    "from": ">=1.0.0-dev.1 <2.0.0",
+    "strategy": "compatible"
+  },
+  "integrity": {
+    "keyId": "org.fuzzypeanut.release-1",
+    "signature": "unsigned"
+  }
+}
