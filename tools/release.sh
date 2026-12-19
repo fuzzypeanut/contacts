@@ -6,7 +6,8 @@
 #
 #   image ARCH OUT
 #       Build the backend image for linux/ARCH as an OCI archive with BuildKit SBOM and provenance, its license
-#       notice bundle and a Trivy report (fails on HIGH or CRITICAL, except tools/trivy-exceptions.txt):
+#       notice bundle and a Trivy report (fails on HIGH or CRITICAL, except tools/trivy-exceptions.txt, or when it
+#       finds no Rust dependencies in the binary):
 #       OUT/ARCH.oci.tar, .notices.tar, .vulnerabilities.json. Run once per architecture, natively.
 #   stage ARTIFACTS VERSION SERIAL OUT
 #       From both architectures' outputs in ARTIFACTS: merge one image index tagged VERSION, push it by digest with
@@ -104,12 +105,20 @@ image() {
     docker run --rm --cap-drop ALL --security-opt no-new-privileges -v "$layout:/image:ro" \
         -v "$repo/tools/trivy-exceptions.txt:/trivy-exceptions.txt:ro" "$trivy_image" \
         image --no-progress --input /image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format json \
-        --ignorefile /trivy-exceptions.txt --show-suppressed >"$out/$arch.vulnerabilities.json" || status=$?
+        --ignorefile /trivy-exceptions.txt --show-suppressed --list-all-pkgs >"$out/$arch.vulnerabilities.json" || status=$?
     rm -rf "$layout"
     # The findings, suppressed ones included, readable in the log.
     docker run --rm --cap-drop ALL --security-opt no-new-privileges --network none -v "$out:/out:ro" "$trivy_image" \
         convert --scanners vuln --format table --show-suppressed "/out/$arch.vulnerabilities.json" || ((status))
     ((status == 0)) || fail "Trivy found HIGH or CRITICAL vulnerabilities in linux/$arch"
+    # The binary embeds its dependency list (cargo auditable, Dockerfile); a scan that did not read it proves nothing.
+    local rust
+    volume "$out" ro
+    rust=$(py -c 'import json, sys
+print(sum(len(r.get("Packages") or []) for r in json.load(open(sys.argv[1])).get("Results", []) if r.get("Type") == "rustbinary"))' \
+        "$out/$arch.vulnerabilities.json")
+    ((rust > 0)) || fail "Trivy found no Rust dependencies in linux/$arch"
+    say "Trivy scanned $rust Rust packages in linux/$arch"
     say "Built $out/$arch.oci.tar"
 }
 
