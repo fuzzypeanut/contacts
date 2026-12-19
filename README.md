@@ -44,6 +44,8 @@ exactly what the owner-dev `package.py` builds. All steps are in `tools/release.
 - On every pull request and push to `main`, a dry run: the workload image is built natively for linux/amd64 and
   linux/arm64 (static musl, scratch) with SBOM and provenance, and Trivy fails on any HIGH or CRITICAL finding
   except owner-approved, unexpired entries in `tools/trivy-exceptions.txt` (the log lists suppressed findings).
+  The binary is built with `cargo auditable`, so it embeds its dependency list and Trivy scans its Rust crates;
+  the scan fails if it finds none.
   Then, with test-only keys made in the job and a throwaway local registry, both architectures are merged into one
   image index with notice and Trivy referrers, the module is built (`Web.Dockerfile`), and two releases are
   signed, verified and written as a source tree, the second carrying the first forward. The result is kept as a
