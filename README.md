@@ -28,7 +28,7 @@ The owner-dev package uses the private development publisher under `org.fuzzypea
 
 Contacts rechecks the Gateway's delegated request through the official Rust Authorization SDK. PostgreSQL credentials are app-scoped. The runtime role has no platform table access and cannot alter the migration schema or delete mutation journal records. The journal records identifiers and request digests rather than contact contents. Contacts and mutation records persist independently of the workload.
 
-[API contract](contacts.openapi.json) · [Owner-dev access](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/components/deploy/owner-dev.md) · [PRD 0005](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0005-conformance-plugin.md)
+[API contract](contacts.openapi.json) · [Owner-dev access](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/components/deploy/owner-dev.md) · [PRDs](prds/README.md) · [PRD 0005](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0005-conformance-plugin.md)
 
 Use the existing signed bundle and Registry operator workflow for package verification. [Retained-data maintenance](maintenance/README.md)
 
