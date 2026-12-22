@@ -5,6 +5,7 @@ Product requirements for Contacts. They were moved here from the [platform repos
 ## Open
 
 - [0055 Direct Contacts migration](Todo/0055-contacts-provider-migration.md)
+- [0069 Contacts: settings levels](Todo/0069-contacts-settings-levels.md)
 
 ## Done
 
