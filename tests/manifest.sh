@@ -19,7 +19,7 @@ docker run --rm --network bridge -v "$PWD:/contacts:ro" -v "$platform/contracts:
     # The release manifest (plugin.json, signed by tools/package.py) must declare exactly what the owner-dev
     # package.py builds; only the image repository and the signature differ.
     python -B /contacts/tools/package.py package --image "ghcr.io/fuzzypeanut/contacts@sha256:$digest" \
-        --frontend /dist/main.js --version 1.0.0-dev.27 --key "$work/ca/calendar-publisher.key" \
+        --frontend /dist/main.js --version 1.0.0-dev.28 --key "$work/ca/calendar-publisher.key" \
         --key-id org.fuzzypeanut.fixture-key --out "$work/release"
     openssl pkey -in "$work/ca/calendar-publisher.key" -pubout -out "$work/publisher.pem"
     python -B /contacts/tools/package.py verify --package "$work/release" --public-key "$work/publisher.pem"
