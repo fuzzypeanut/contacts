@@ -199,11 +199,11 @@
       {/if}
       {#if preview}
         <Status kind="info">Review {preview.count} contact(s) before importing.</Status>
-        {#if preview.knownSources}<p>{preview.knownSources} previously imported contact(s) will be skipped.</p>{/if}
+        {#if preview.knownSources}<p>{preview.knownSources} contact(s) repeat a source ID in this book or file and will be skipped.</p>{/if}
         <ul class="preview-list">
           {#each preview.rows as row}
             <li><strong>{row.name}</strong> {row.email || row.telephone}
-              {#if row.existingSource}<small>Already imported</small>
+              {#if row.existingSource}<small>Repeated source ID</small>
               {:else if row.possibleDuplicate}<small>Possible duplicate</small>{/if}
             </li>
           {/each}

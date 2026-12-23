@@ -99,6 +99,15 @@ fixture books
 fixture bulk
 fixture exchange
 fixture guided_import
+# Only the original import and the changed-source no-op should create receipts.
+compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"
+    psql -X -Atq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL' | grep -qx t
+SELECT count(*)=2 AND sum(i.affected)=1 AND bool_and(
+    i.actor='5b0a6f8e-1c2d-4e3f-8a9b-0c1d2e3f4a51' AND octet_length(i.request_digest)=32)
+FROM contact_import i JOIN address_book b ON (i.organization,i.book_id)=(b.organization,b.id)
+WHERE b.organization='org-first' AND b.name='Second migration';
+SQL
+echo 'PASS import receipts bind the editor, destination and outcome without recording rejected attempts as imports'
 fixture merge
 fixture suggestions
 fixture carddav

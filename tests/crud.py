@@ -412,7 +412,47 @@ def guided_import():
     repeated, result = add_vcard(vcard.replace("Portable Source","Renamed Source"))
     assert repeated["knownSources"] == 1 and result["affected"] == 0
     assert "UID:portable-source-id\r\n" in request(path="export",params=vc_scope)["text"]
-    print("PASS guided CSV mapping, destination isolation, skip policy, and retained vCard source UID")
+    # Earlier rows count only if the selected policy actually inserts them.
+    batch = {"text":"name,email\nFirst One,one@example.invalid\nFIRST ONE,two@example.invalid\n"
+                    "Second Two,TWO@example.invalid\nThird Three,one@example.invalid\n"
+                    "Fourth Four,\nFifth Five,\n","skip_duplicates":True}
+    skip = request("POST", path="import", params=csv_scope, fields=batch)
+    assert skip["possibleDuplicates"] == ["FIRST ONE","Third Three"]
+    keep = request("POST", path="import", params=csv_scope, fields={**batch,"skip_duplicates":False})
+    assert keep["possibleDuplicates"] == ["FIRST ONE","Second Two","Third Three"]
+    assert request("POST", path="import", params=csv_scope,
+                   fields={**batch,"confirmation":skip["confirmation"]}) == {"affected":4}
+    print("PASS mapped CSV, same-batch duplicates, policy-dependent preview and retained vCard source UID")
+
+    # A changed source replay cannot overwrite a local edit. Reusing a source ID in
+    # another book is independent, and a revoked editor cannot commit or replay.
+    second = request("POST", fields={"name":"Second migration","access":"private"}, path="books", expected=201)
+    share(second["id"], 0, granteeId=editor, role="edit")
+    target = {"book":second["id"],"format":"vcard"}
+    batch = {"text":vcard + vcard.replace("Portable Source","Later Source")}
+    preview = request("POST", path="import", params=target, fields=batch, who=editor)
+    assert preview["knownSources"] == 1
+    assert [row["existingSource"] for row in preview["rows"]] == [False,True]
+    confirmed = {**batch,"confirmation":preview["confirmation"]}
+    key = str(uuid4())
+    assert request("POST", path="import", params=target, fields=confirmed, who=editor, key=key) == {"affected":1}
+    scope = {"book":second["id"]}
+    imported, = request(params=scope)["items"]
+    assert imported["name"] == "Portable Source"
+    request("PUT", imported["id"], dict(name="Local edit", email="", telephone=""), imported["revision"], params=scope)
+    changed = {"text":vcard.replace("Portable Source","Changed Source")}
+    new = request("POST", path="import", params=target, fields=changed, who=editor)
+    assert new["knownSources"] == 1
+    changed["confirmation"] = new["confirmation"]
+    request("POST", path="import", params=target, fields=changed, who=editor, key=key, expected=409)
+    assert request("POST", path="import", params=target, fields=changed, who=editor) == {"affected":0}
+    pending = {"text":card("new-source","Pending")}
+    pending["confirmation"] = request("POST", path="import", params=target, fields=pending, who=editor)["confirmation"]
+    share(second["id"], 1, granteeId=editor, role="view")
+    request("POST", path="import", params=target, fields=pending, who=editor, expected=403)
+    request("POST", path="import", params=target, fields=confirmed, who=editor, key=key, expected=403)
+    assert [item["name"] for item in request(params=scope)["items"]] == ["Local edit"]
+    print("PASS scoped source IDs, local edits, changed replay conflict, revoked confirmation and replay")
 
 
 def gallery():
