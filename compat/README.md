@@ -23,10 +23,10 @@ CI runs it on every pull request and push on AMD64 and ARM64. `bash tests/compat
 against the newest platform (its latest release tag, or `main` until the platform publishes releases); CI runs
 it weekly so a platform change that breaks Contacts is reported before a release depends on it.
 
-Contacts has no browser suite that runs without the signed Shell: `tests/browser.mjs` and
-`tests/browser-sharing.mjs` drive an installed, signed Contacts through the Shell (owner-dev or signed Compose),
-so they still run from the platform repository's `components/contacts-starter` until Contacts installs from its
-own releases (PRD 0052 R-6).
+The Release workflow runs `tests/install-browser.mjs` on disposable AMD64 and ARM64 Compose hosts.
+It replaces the installed Contacts with the signed dry-run release through the Administrative Shell and checks
+the retained contact and creation receipt through the Gateway. The separate `tests/browser.mjs` and
+`tests/browser-sharing.mjs` suites require a signed Shell and accounts provisioned for their scenarios.
 
 Until the platform publishes signed releases (PRD 0040), Authorization and the deployment fixtures are built
 from the platform source at the pinned commit. When releases exist, the suite manifest names released images

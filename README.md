@@ -53,8 +53,9 @@ exactly what the owner-dev `package.py` builds. All steps are in `tools/release.
 - The `install` job, on AMD64 and ARM64, installs the platform pinned in `compat/suite.json` with its own
   installer, which installs its own build of Contacts. In the Shells it stores a contact, uninstalls that Contacts
   with its data retained, adds the dry-run source and publisher and installs Contacts from it through PRD 0031's
-  sources path. The released Contacts must answer through the Gateway with the retained contact and mount in the
-  workspace (`tests/install.sh`, `tests/install-browser.mjs`).
+  sources path. The released Contacts must return the original creation receipt when the Gateway retries
+  the same request, reject a changed request with that key, retain one contact with the same fields and revision,
+  and mount in the workspace (`tests/install.sh`, `tests/install-browser.mjs`).
 - A `v*` tag would publish the image to GHCR, the source to GitHub Pages and a GitHub release. Nothing is
   published before the official beta (PRD 0052 D-3): no tag, key, secret or Pages site exists yet. The release
   skill (`.claude/skills/release/SKILL.md`) lists the owner's steps for then.

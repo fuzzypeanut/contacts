@@ -54,18 +54,21 @@ const failures = []
 try {
   const context = await browser.newContext({ignoreHTTPSErrors: true, viewport: {width: 1440, height: 900},
     reducedMotion: 'reduce', storageState: '/state/session.json'})
-  const request = (method, path, data) => {
+  const request = (method, path, data, key) => {
     const headers = {'X-FP-Organization': organization, Origin: origin}
-    if (method !== 'GET') headers['Idempotency-Key'] = randomUUID()
+    if (method !== 'GET') headers['Idempotency-Key'] = key ?? randomUUID()
     return context.request.fetch(`${origin}/api/v1/plugins/${plugin.pluginId}${path}`, {method, data, headers})
   }
-  const call = async (method, path, data, status = 200) => {
-    const response = await request(method, path, data)
+  const call = async (method, path, data, status = 200, key) => {
+    const response = await request(method, path, data, key)
     assert.equal(response.status(), status, `${method} ${path}: ${response.status()} ${await response.text()}`)
     return response.json()
   }
   const retained = {name: 'Retained ' + randomUUID().slice(0, 8), email: 'retained@example.invalid', telephone: '+1 555 0100'}
-  retained.id = (await call('POST', '/contacts', retained, 201)).id
+  const key = randomUUID()
+  const receipt = await call('POST', '/contacts', retained, 201, key)
+  assert.equal(receipt.revision, 1)
+  assert.ok(receipt.id)
   pass('the platform-built Contacts stored a synthetic contact through the Gateway')
 
   const shellContext = await browser.newContext({ignoreHTTPSErrors: true, viewport: {width: 1440, height: 900}, reducedMotion: 'reduce'})
@@ -108,7 +111,7 @@ try {
       await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
     }
   }
-  assert.notEqual((await request('GET', `/contacts?id=${retained.id}`)).status(), 200, 'the uninstalled Contacts still answered')
+  assert.notEqual((await request('GET', `/contacts?id=${receipt.id}`)).status(), 200, 'the uninstalled Contacts still answered')
   pass('the platform-built Contacts was disabled and uninstalled with its data retained, and its route stopped answering')
 
   await nav.getByRole('button', {name: 'Sources', exact: true}).click()
@@ -166,7 +169,16 @@ try {
   pass(`one confirmation installed ${plugin.pluginId} ${plugin.version} for ${plugin.architecture} from ${plugin.source}: fetched, verified, admitted, provisioned, enrolled and activated by the platform`)
   await shellContext.close()
 
-  assert.equal((await call('GET', `/contacts?id=${retained.id}`)).name, retained.name)
+  // A client may have lost the original response before the operator changed sources.
+  // Replaying it must return the original receipt without inserting a second contact.
+  assert.deepEqual(await call('POST', '/contacts', retained, 201, key), receipt)
+  const changed = await call('POST', '/contacts', {...retained, name: 'Changed retry'}, 409, key)
+  assert.equal(changed.code, 'REQUEST_CONFLICT')
+  const after = await call('GET', `/contacts?id=${receipt.id}`)
+  for (const [field, value] of Object.entries({...retained, ...receipt})) assert.equal(after[field], value, field)
+  const matches = await call('GET', `/contacts?q=${encodeURIComponent(retained.name)}`)
+  assert.deepEqual(matches.items.map(row => row.id), [receipt.id])
+  pass('the original create receipt survived reinstall, rejected a changed retry and preserved one unchanged contact')
   const created = {name: 'Released ' + randomUUID().slice(0, 8), email: 'released@example.invalid', telephone: ''}
   created.id = (await call('POST', '/contacts', created, 201)).id
   assert.equal((await call('GET', `/contacts?id=${created.id}`)).name, created.name)
