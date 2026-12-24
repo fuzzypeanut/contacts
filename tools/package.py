@@ -2,10 +2,10 @@
 
 Run it in the pinned Python container (see tools/package.sh), never with host tools:
 
-  package  --image REPO@sha256:... [--frontend web/dist/main.js] --version X.Y.Z --key KEY [--key-id ID] --out DIR
+  package  --image REPO@sha256:... [--frontend web/dist/main.js] [--frontend-notices DIR] --version X.Y.Z --key KEY [--key-id ID] --out DIR
       Fill every digest in plugin.json from exact build outputs, set the version, sign the manifest
       and write DIR/manifest.json plus every referenced file (DIR/main.js, DIR/api.openapi.json).
-  verify   --package DIR --public-key PUB
+  verify   --package DIR --public-key PUB [--require-frontend-notices]
       Recompute every file digest and verify the manifest signature, as the Registry does at admission.
   keygen   --key KEY --public-key PUB
       Create an Ed25519 key pair (the publisher key or the source index key) and print its raw public key
@@ -81,6 +81,35 @@ def references(node):
             yield from references(value)
 
 
+FRONTEND_NOTICES = ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt", "components.cdx.json", "components.spdx.json")
+
+
+def verify_frontend(directory):
+    """Require the same licensed npm versions in the Vite inventory and the published SPDX document."""
+    root = Path(directory)
+    for name in FRONTEND_NOTICES:
+        path = root / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            fail(f"missing frontend notice file {name}")
+    for name in ("LICENSE", "NOTICE"):
+        if (root / name).read_bytes() != (ROOT / name).read_bytes():
+            fail(f"frontend {name} differs from this release")
+    inventory = json.loads((root / "components.cdx.json").read_bytes())["components"]
+    spdx = json.loads((root / "components.spdx.json").read_bytes())["packages"]
+    expected = sorted((p["purl"], p["name"], p["version"], p["licenses"][0]["expression"]) for p in inventory)
+    actual = sorted((ref["referenceLocator"], p["name"], p["versionInfo"], p["licenseDeclared"])
+                    for p in spdx for ref in p["externalRefs"] if ref["referenceType"] == "purl")
+    if not expected or len(spdx) != len(expected) or actual != expected:
+        fail("frontend SPDX differs from the Vite inventory")
+    notices = (root / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8")
+    # The pinned generator groups identical license texts under one list of users.
+    covered = {item for line in notices.splitlines() if line.startswith("Used by: ")
+               for item in line.removeprefix("Used by: ").split(", ")}
+    for _, name, version, license_id in expected:
+        if f"{name} {version}" not in covered or f"  {name} {version}  {license_id}" not in notices:
+            fail(f"missing notice for {name} {version}")
+
+
 def package(args):
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
     if not VERSION.fullmatch(args.version):
@@ -105,6 +134,12 @@ def package(args):
     if ("frontend" in manifest) != bool(args.frontend):
         fail("pass --frontend exactly when plugin.json declares a frontend")
     sources = {"/main.js": Path(args.frontend)} if args.frontend else {}
+    if args.frontend_notices:
+        verify_frontend(args.frontend_notices)
+        for name in FRONTEND_NOTICES:
+            path = "/" + name
+            manifest["frontend"]["assets"].append({"path": path, "digest": ""})
+            sources[path] = Path(args.frontend_notices) / name
     for item in references(manifest):
         source = sources.get(item["path"], ROOT / item["path"].lstrip("/"))
         if not source.is_file():
@@ -133,6 +168,11 @@ def verify(args):
         target = out / item["path"].lstrip("/")
         if not target.is_file() or digest(target.read_bytes()) != item["digest"]:
             fail(f"{item['path']} is missing or does not match its digest")
+    if args.require_frontend_notices:
+        assets = {asset["path"] for asset in manifest["frontend"]["assets"]}
+        if not all("/" + name in assets for name in FRONTEND_NOTICES):
+            fail("release manifest omits frontend notices")
+        verify_frontend(out)
     for service in manifest.get("services", []):
         if not DIGEST.fullmatch(service["image"]["digest"]) or set(service["image"]["digest"][7:]) == {"0"}:
             fail(f"service {service['id']} has no real image digest")
@@ -171,12 +211,14 @@ def main():
     build = commands.add_parser("package")
     build.add_argument("--image", required=True)
     build.add_argument("--frontend", help="the built main.js; required when plugin.json declares a frontend")
+    build.add_argument("--frontend-notices", help="generated license and inventory directory for release builds")
     build.add_argument("--version", required=True)
     build.add_argument("--key", required=True)
     build.add_argument("--key-id", help="the publisher key ID operators trust; default: integrity.keyId in plugin.json")
     build.add_argument("--out", required=True)
     check = commands.add_parser("verify")
     check.add_argument("--package", required=True)
+    check.add_argument("--require-frontend-notices", action="store_true", help="verify all signed release notices")
     check.add_argument("--public-key", required=True)
     create = commands.add_parser("keygen")
     create.add_argument("--key", required=True)
