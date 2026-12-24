@@ -92,8 +92,22 @@ try {
   await shell.getByRole('dialog', {name: 'Disable plugin'}).getByRole('button', {name: 'Confirm plugin disablement'}).click()
   await shell.getByText(`Disabled ${plugin.name}.`, {exact: true}).waitFor()
   await shell.getByRole('button', {name: `Uninstall ${plugin.pluginId}`, exact: true}).click()
-  await shell.getByRole('dialog', {name: 'Uninstall plugin and keep its data'})
-    .getByRole('button', {name: 'Confirm uninstall', exact: true}).click()
+  const uninstallDialog = shell.getByRole('dialog', {name: 'Uninstall plugin and keep its data'})
+  const uncertain = uninstallDialog.getByText('Uninstall could not be confirmed. Retry to check the same request.', {exact: true})
+  const rejected = shell.getByText('Uninstall was rejected. Review the current plugin status.', {exact: true})
+  async function confirmUninstall() {
+    const [request] = await Promise.all([
+      shell.waitForRequest(r => r.method() === 'PUT' && r.url() === `${admin}/api/v1/admin/plugins/uninstall`),
+      uninstallDialog.getByRole('button', {name: 'Confirm uninstall', exact: true}).click()
+    ])
+    const headers = request.headers()
+    assert.equal(headers['x-fp-organization'], organization)
+    assert.deepEqual(request.postDataJSON(), {pluginId: plugin.pluginId})
+    assert.ok(headers['idempotency-key'] && headers['if-match'])
+    return {key: headers['idempotency-key'], generation: headers['if-match']}
+  }
+  const original = await confirmUninstall()
+  let retried = false
   // Until the controller has removed the workload, the Registry reports the cleanup as pending. A view that did not
   // load is opened again.
   const uninstalled = shell.getByRole('table', {name: 'Disabled and uninstalled plugins'}).getByRole('row').filter({hasText: plugin.pluginId})
@@ -104,6 +118,15 @@ try {
       throw new Error('Contacts was not uninstalled. Manage plugins shows: ' + await shell.locator('body').innerText())
     }
     await new Promise(resolve => setTimeout(resolve, 3000))
+    assert.equal(await rejected.isVisible(), false, 'uninstall rejected')
+    if (await uncertain.isVisible()) {
+      // Only the still-open dialog holds the command whose acknowledgement was lost.
+      assert.equal(retried, false, 'uninstall still unconfirmed after replay')
+      retried = true
+      assert.deepEqual(await confirmUninstall(), original, 'uninstall retry changed the key or generation')
+      console.log('NOTE Replayed the original uninstall request after an unconfirmed response.')
+      continue
+    }
     const check = uninstalled.getByRole('button', {name: `Check uninstall for ${plugin.pluginId}`, exact: true})
     if (await check.count()) await check.click()
     else if (!await uninstalled.count()) {
