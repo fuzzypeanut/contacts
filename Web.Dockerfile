@@ -8,10 +8,10 @@ ARG FP_PLATFORM_COMMIT=0fc29724d05916240c402831aeb5febcc52110dc
 RUN git init -q /tmp/platform && \
     git -C /tmp/platform fetch -q --depth 1 https://github.com/fuzzypeanut/fuzzypeanut "$FP_PLATFORM_COMMIT" && \
     test "$(git -C /tmp/platform rev-parse FETCH_HEAD)" = "$FP_PLATFORM_COMMIT" && \
-    mkdir -p /src/components && git -C /tmp/platform archive FETCH_HEAD components/design-system/src | tar -x -C /src && \
+    mkdir -p /work/components && git -C /tmp/platform archive FETCH_HEAD components/design-system/src | tar -x -C /work && \
     rm -rf /tmp/platform
-# Build beside the pinned design system so the module's relative imports resolve.
-WORKDIR /src/components/contacts-starter
+# Match the notice collector's absolute paths. Svelte uses them in scoped CSS identifiers.
+WORKDIR /work/components/contacts-starter
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts && ln -s contacts-starter/node_modules ../node_modules
 COPY tsconfig.json ./
@@ -19,4 +19,4 @@ COPY web web
 RUN npm run check && npm run build
 
 FROM scratch
-COPY --from=build /src/components/contacts-starter/dist /dist
+COPY --from=build /work/components/contacts-starter/dist /dist

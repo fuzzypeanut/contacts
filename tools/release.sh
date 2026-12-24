@@ -8,10 +8,11 @@
 #       Build the backend image for linux/ARCH as an OCI archive with BuildKit SBOM and provenance, its license
 #       notice bundle and a Trivy report (fails on HIGH or CRITICAL, except tools/trivy-exceptions.txt, or when it
 #       finds no Rust dependencies in the binary):
-#       OUT/ARCH.oci.tar, .notices.tar, .vulnerabilities.json. Run once per architecture, natively.
+#       OUT/ARCH.oci.tar, .notices.tar, .vulnerabilities.json and .main.js. The AMD64 job also generates
+#       OUT/frontend/ for the shared browser bundle. Run once per architecture, natively.
 #   stage ARTIFACTS VERSION SERIAL OUT
 #       From both architectures' outputs in ARTIFACTS: merge one image index tagged VERSION, push it by digest with
-#       its referrers, build the frontend, sign the package (tools/package.py), verify it, and write the signed
+#       its referrers, compare the frontend builds, sign the package (tools/package.py), verify it, and write the signed
 #       source tree OUT/site (tools/release.py source) and the package files OUT/package.
 #   resign PREVIOUS SERIAL OUT
 #       Re-sign the source tree in PREVIOUS with a new serial and expiry; OUT/site is the new tree.
@@ -73,6 +74,29 @@ exceptions() {
             fail "tools/trivy-exceptions.txt: no exp: date in '$line'"
         [[ "${expiry#exp:}" > "$(date -u +%F)" ]] || fail "tools/trivy-exceptions.txt: '$line' has expired"
     done <tools/trivy-exceptions.txt
+}
+
+# The browser module is shared across architectures. Build it natively on both runners,
+# and collect its notices once. Stage compares the bytes before publishing either image.
+frontend() {
+    local root=$work/browser
+    docker buildx build --builder "$builder" --platform "linux/$arch" --file "$source/Web.Dockerfile" \
+        --output "type=local,dest=$work/web" "$source"
+    cp "$work/web/dist/main.js" "$out/$arch.main.js"
+    [[ "$arch" == amd64 ]] || return 0
+
+    # Give the pinned Vite collector only the frontend and the design system used by Web.Dockerfile.
+    mkdir -p "$root/components/contacts-starter"
+    cp "$source/LICENSE" "$source/NOTICE" "$root/"
+    cp -R "$source"/{web,package.json,package-lock.json,tsconfig.json} "$root/components/contacts-starter/"
+    git -C "$work/platform" checkout -q "$platform" -- components/design-system/src
+    cp -R "$work/platform/components/design-system" "$root/components/"
+    cp "$source/tools/notice-build.mjs" "$root/components/contacts-starter/"
+    cp "$out/$arch.main.js" "$root/components/contacts-starter/expected.js"
+    bash "$distribution/notices.sh" "$root" contacts-starter "$arch" "$out/frontend" notice-build.mjs
+    docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+        -v "$out/frontend:/bundle:ro" "$trivy_image" sbom --offline-scan --skip-db-update --skip-version-check \
+        --format spdx-json /bundle/components.cdx.json >"$out/frontend/components.spdx.json"
 }
 
 image() {
@@ -142,6 +166,7 @@ print(sum(len(r.get("Packages") or []) for r in json.load(open(sys.argv[1])).get
         "$out/$arch.vulnerabilities.json")
     ((rust > 0)) || fail "Trivy found no Rust dependencies in linux/$arch"
     say "Trivy scanned $rust Rust packages in linux/$arch"
+    frontend
     say "Built $out/$arch.oci.tar"
 }
 
@@ -187,7 +212,7 @@ print(json.dumps({"pluginId": manifest["id"], "name": manifest["name"], "version
 
 stage() {
     [[ $# == 4 && "$3" =~ ^[1-9][0-9]*$ ]] || fail 'Usage: release.sh stage ARTIFACTS VERSION SERIAL OUT'
-    local artifacts version=$2 serial=$3 repository push digest arch frontend=() previous=() hosts=() host
+    local artifacts version=$2 serial=$3 repository push digest arch previous=() hosts=() host
     artifacts=$(realpath "$1")
     mkdir -p "$4"
     out=$(realpath "$4")
@@ -197,10 +222,13 @@ stage() {
     repository=$(field plugin.json services 0 image repository)
     push=${FP_PUSH_REPOSITORY:-$repository}
     for arch in amd64 arm64; do
-        for file in oci.tar notices.tar vulnerabilities.json; do
+        for file in oci.tar notices.tar vulnerabilities.json main.js; do
             [[ -s "$artifacts/$arch.$file" ]] || fail "Missing $arch.$file in $artifacts"
         done
     done
+
+    cmp "$artifacts/amd64.main.js" "$artifacts/arm64.main.js" || fail 'The frontend builds differ'
+    py -c 'from tools.package import verify_frontend; import sys; verify_frontend(sys.argv[1])' "$artifacts/frontend"
 
     say "Merging both architectures into one image index ($version)"
     digest=$(py tools/release.py merge "$artifacts/amd64.oci.tar" "$artifacts/arm64.oci.tar" "$out/layout" "$version")
@@ -228,23 +256,13 @@ stage() {
     oras discover $(plain --plain-http) --format json "$push@$digest" >"$out/referrers.json"
     py tools/release.py referrers "$out/referrers.json"
 
-    if [[ -f Web.Dockerfile ]]; then
-        say 'Building the frontend module'
-        docker build -q -t "fp-release-web:$$" -f Web.Dockerfile . >/dev/null
-        local container
-        container=$(docker create "fp-release-web:$$" /none)
-        docker cp "$container:/dist/main.js" "$out/main.js" >/dev/null
-        docker rm "$container" >/dev/null
-        docker image rm "fp-release-web:$$" >/dev/null
-        frontend=(--frontend "$out/main.js")
-    fi
-
     say "Signing and verifying the package"
-    py tools/package.py package --image "$repository@$digest" "${frontend[@]}" --version "$version" \
+    py tools/package.py package --image "$repository@$digest" --frontend "$artifacts/amd64.main.js" \
+        --frontend-notices "$artifacts/frontend" --version "$version" \
         --key "$keys/publisher.key" ${FP_PUBLISHER_KEY_ID:+--key-id "$FP_PUBLISHER_KEY_ID"} --out "$out/package"
     docker run --rm --network none --user "$(id -u):$(id -g)" -v "$keys:$keys:ro" -v "$out:$out" "$python" \
         openssl pkey -in "$keys/publisher.key" -pubout -out "$out/publisher.pem"
-    py tools/package.py verify --package "$out/package" --public-key "$out/publisher.pem"
+    py tools/package.py verify --require-frontend-notices --package "$out/package" --public-key "$out/publisher.pem"
 
     say "Writing the signed source tree (serial $serial)"
     if [[ -n "${FP_PREVIOUS_SOURCE:-}" ]]; then
@@ -258,7 +276,7 @@ stage() {
         --index-key "$keys/index.key" --days "${FP_SOURCE_DAYS:-30}" --name "$(basename "$repository")" \
         "${previous[@]}" "${hosts[@]}"
     operator_values >"$out/operator.json"
-    cp LICENSE NOTICE THIRD_PARTY_LICENSES.md "$out/package/"
+    cp THIRD_PARTY_LICENSES.md "$out/package/"
     no_key_material "$out" "$artifacts"
     say "Staged $(field "$out/operator.json" pluginId) $version: $push@$digest"
 }
@@ -328,6 +346,15 @@ dry_run() {
     [[ "$(py -c 'import json, sys; print(" ".join(v["version"] for p in json.load(open(sys.argv[1]))["plugins"] for v in p["versions"]))' \
         "$out/site/index.json")" == "$base-dev.$n $base-dev.$((n + 1))" ]] || fail 'The second release did not carry the first forward'
     say 'PASS the second release lists both versions under a higher serial'
+    # Even one extra byte in the published notices must fail the signed asset digest.
+    cp -R "$out/package" "$work/altered"
+    printf '\n' >>"$work/altered/THIRD-PARTY-NOTICES.txt"
+    status=0
+    py tools/package.py verify --require-frontend-notices --package "$work/altered" \
+        --public-key "$out/publisher.pem" >"$work/altered.log" 2>&1 || status=$?
+    [[ $status != 0 ]] && grep -q '/THIRD-PARTY-NOTICES.txt is missing or does not match its digest' "$work/altered.log" ||
+        { cat "$work/altered.log"; fail 'Expected refusal of altered frontend notices'; }
+    say 'PASS altered frontend notice bytes are refused'
     status=0
     # A separate process, because errexit does not apply inside a subshell whose status is tested.
     (FP_PREVIOUS_SOURCE=$out/site bash tools/release.sh stage "$artifacts" "$base-dev.$((n + 1))" "$((n + 2))" "$work/again") \

@@ -89,6 +89,13 @@ manifest = {
 }
 manifest["frontend"] = {"entrypoint": "/main.js", "mountApi": ">=1.0.0 <2.0.0",
                         "assets": [{"path": "/main.js", "digest": stage(Path(frontend).read_bytes())}]}
+# Match the release manifest when the caller supplies its generated browser notices after the version.
+if len(releases) > 1:
+    from tools.package import FRONTEND_NOTICES, verify_frontend
+    notices = Path(releases[1])
+    verify_frontend(notices)
+    manifest["frontend"]["assets"].extend(
+        {"path": "/" + name, "digest": stage((notices / name).read_bytes())} for name in FRONTEND_NOTICES)
 signed = root / "ca" / "contacts-manifest.payload"
 signed.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
 manifest["integrity"]["signature"] = encoded(openssl("pkeyutl", "-sign", "-rawin", "-inkey", private, "-in", signed))
