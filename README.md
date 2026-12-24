@@ -1,5 +1,11 @@
 # Contacts Starter
 
+[The pre-1.0 architecture pause](https://github.com/fuzzypeanut/fuzzypeanut/issues/246) limits new builds
+and release checks to Linux AMD64. The release workflow sets `FP_RELEASE_ARCHITECTURES=amd64`.
+The default release tools still require both architectures. After stable 1.0, restore the ARM64
+runner and required checks, remove the override, and qualify both architectures before advertising ARM64.
+Single-architecture staging accepts only development and CI versions. Stable releases still require both archives.
+
 Contacts is a signed native FuzzyPeanut application. The first increment owns a personal address book with contact names, email addresses and telephone numbers. The browse increment adds server-side search across names, emails and phone numbers, both alphabetical directions, and 50-row continuation pages. Its API and PostgreSQL schema are independently versioned.
 
 Contacts supports structured profiles and photos, recently edited sorting, personal and organization-shared address books, groups, labels, bulk actions, CSV/vCard transfer and explicit duplicate merging. Book sharing is available to current Contacts-authorized organization members as viewers or editors. Guided file imports are bounded to 100 contacts per file. vCard export includes only the primary photo. [Migration guide](migration.md) The [recipient lookup contract](contact-suggestions.openapi.json) provides a minimal scoped result for future Mail and Calendar consumers. CardDAV serves WebDAV Class 1 and 3 without locking, with ACL reporting, COPY and MOVE, addressbook-query filters with both required collations, and vCard 3.0 and 4.0 stored as submitted. Unmodeled properties, parameters and groups are preserved. Client interoperability remains open. The private storage key includes both the organization and canonical user.
@@ -18,7 +24,7 @@ bash tests/compat.sh latest          # the same against the latest platform
 bash tools/licenses.sh               # license policy; regenerates THIRD_PARTY_LICENSES.md
 ```
 
-The Rust SDK (`Cargo.toml`) and the design system (`Web.Dockerfile`) come from the platform repository at the exact commit pinned in [compat/suite.json](compat/suite.json), until they are published at the beta (PRD 0052 D-3). `tests/compat.sh` fails if the three pins differ. CI builds both images on AMD64 and ARM64 with an image-contents check, runs the license policy, DCO and public-history checks, and runs the service suite against the pinned platform on both architectures on every pull request, and against the latest platform weekly. Every compatibility bug becomes a regression test under `tests/compat/` here and in each other repository involved.
+The Rust SDK (`Cargo.toml`) and the design system (`Web.Dockerfile`) come from the platform repository at the exact commit pinned in [compat/suite.json](compat/suite.json), until they are published at the beta (PRD 0052 D-3). `tests/compat.sh` fails if the three pins differ. CI builds both images on AMD64 with an image-contents check, runs the license policy, DCO and public-history checks, and runs the service suite against the pinned platform on Linux AMD64 on every pull request, and against the latest platform weekly. Every compatibility bug becomes a regression test under `tests/compat/` here and in each other repository involved.
 
 The service suite uses disposable PostgreSQL, the real Authorization service, synthetic Ed25519 proofs and the Contacts runtime image. It verifies CRUD, optimistic revisions, idempotency, account and organization isolation, the app-owned mutation journal and database persistence after restart. It also seeds 25,000 disposable contacts and measures application requests through TLS and the real Authorization service.
 
@@ -41,16 +47,15 @@ manifest; `tools/package.py` fills its digests and signs it, and `tests/manifest
 exactly what the owner-dev `package.py` builds. All steps are in `tools/release.sh`, run by
 `.github/workflows/release.yml`:
 
-- On every pull request and push to `main`, a dry run: the workload image is built natively for linux/amd64 and
-  linux/arm64 (static musl, scratch) with SBOM and provenance, and Trivy fails on any HIGH or CRITICAL finding
+- On every pull request and push to `main`, a dry run: the workload image is built natively for linux/amd64 (static musl, scratch) with SBOM and provenance, and Trivy fails on any HIGH or CRITICAL finding
   except owner-approved, unexpired entries in `tools/trivy-exceptions.txt` (the log lists suppressed findings).
   The binary is built with `cargo auditable`, so it embeds its dependency list and Trivy scans its Rust crates;
   the scan fails if it finds none.
-  Then, with test-only keys made in the job and a throwaway local registry, both architectures are merged into one
+  Then, with test-only keys made in the job and a throwaway local registry, the native image and attestations form one
   image index with notice and Trivy referrers, the module is built (`Web.Dockerfile`), and two releases are
   signed, verified and written as a source tree, the second carrying the first forward. The result is kept as a
   workflow artifact.
-- The `install` job, on AMD64 and ARM64, installs the platform pinned in `compat/suite.json` with its own
+- The `install` job, on AMD64, installs the platform pinned in `compat/suite.json` with its own
   installer, which installs its own build of Contacts. In the Shells it stores a contact, uninstalls that Contacts
   with its data retained, adds the dry-run source and publisher and installs Contacts from it through PRD 0031's
   sources path. The released Contacts must return the original creation receipt when the Gateway retries

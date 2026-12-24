@@ -19,11 +19,11 @@ builds the platform's Authorization, and runs the `service` suite:
 - the retained-data upgrade: the same database migrated first by Contacts from this repository's `main` (the
   previous release until the change under test merges), seeded the way it wrote data, then by the candidate.
 
-CI runs it on every pull request and push on AMD64 and ARM64. `bash tests/compat.sh latest` does the same
+CI runs it on every pull request and push on AMD64. `bash tests/compat.sh latest` does the same
 against the newest platform (its latest release tag, or `main` until the platform publishes releases); CI runs
 it weekly so a platform change that breaks Contacts is reported before a release depends on it.
 
-The Release workflow runs `tests/install-browser.mjs` on disposable AMD64 and ARM64 Compose hosts.
+The Release workflow runs `tests/install-browser.mjs` on disposable AMD64 Compose hosts.
 It replaces the installed Contacts with the signed dry-run release through the Administrative Shell and checks
 the retained contact and creation receipt through the Gateway. The separate `tests/browser.mjs` and
 `tests/browser-sharing.mjs` suites require a signed Shell and accounts provisioned for their scenarios.
