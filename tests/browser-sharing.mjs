@@ -10,22 +10,30 @@ import {randomUUID} from 'node:crypto'
 import {readFile} from 'node:fs/promises'
 import {chromium} from 'playwright-core'
 
-const origin = process.env.FP_ORIGIN ?? 'https://fp-app.localhost:18443'
-const organization = process.env.FP_ORGANIZATION ?? 'owner-contacts'
+const fixture = process.argv.includes('--isolated')
+const origin = fixture ? 'https://localhost:18443' : process.env.FP_ORIGIN ?? 'https://fp-app.localhost:18443'
+const organization = fixture ? 'org-first' : process.env.FP_ORGANIZATION ?? 'owner-contacts'
 const app = `${origin}/apps/${organization}/org.fuzzypeanut.contacts`
 const read = (who, kind) => readFile(`/fixture/${who}/${kind}`, 'utf8')
 const browser = await chromium.launch({args:['--no-sandbox','--host-resolver-rules=MAP fp-app.localhost 127.0.0.1']})
 
 async function signIn(who, path = app) {
-  const context = await browser.newContext({ignoreHTTPSErrors:true})
-  const response = await context.request.post(origin + '/api/v1/auth/local/recover', {headers:{Origin:origin}, data:{
-    login:(await read(who, 'login')).trim(), password:(await read(who, 'password')).trim(),
-    code:(await read(who, 'recovery')).split('\n')[0]}})
-  assert.equal(response.status(), 200, `${who} could not sign in`)
+  const context = await browser.newContext({ignoreHTTPSErrors:true,
+    extraHTTPHeaders:fixture ? {'X-Fixture-Account':who} : undefined})
+  if (fixture) {
+    if (who === 'foreign') path = path.replace('/org-first/', '/org-second/')
+  } else {
+    const response = await context.request.post(origin + '/api/v1/auth/local/recover', {headers:{Origin:origin}, data:{
+      login:(await read(who, 'login')).trim(), password:(await read(who, 'password')).trim(),
+      code:(await read(who, 'recovery')).split('\n')[0]}})
+    assert.equal(response.status(), 200, `${who} could not sign in`)
+  }
   const page = await context.newPage()
   const failures = []
   page.on('pageerror', error => failures.push(error.message))
+  const loaded = page.waitForResponse(response => response.url().endsWith('/org.fuzzypeanut.contacts/settings/personal'))
   await page.goto(path)
+  assert.equal((await loaded).status(), 200)
   await page.getByRole('heading', {name:'Contacts', exact:true}).waitFor()
   return {context, page, failures}
 }
@@ -34,16 +42,20 @@ const management = page => page.getByText('Manage Contacts', {exact:true})
 async function manage(page) {
   if (!await management(page).evaluate(summary => summary.parentElement.open)) await management(page).click()
 }
-const bookSelect = page => page.getByLabel('Address book', {exact:true})
+const bookSelect = page => page.getByRole('combobox', {name:'Address book', exact:true})
 async function choose(page, name) {
   const value = await bookSelect(page).locator('option', {hasText:name}).getAttribute('value')
   await bookSelect(page).selectOption(value)
 }
-const options = page => bookSelect(page).locator('option').allTextContents()
+async function options(page) {
+  const rows = bookSelect(page).locator('option')
+  await rows.first().waitFor({state:'attached'})
+  return rows.allTextContents()
+}
 
 try {
   const book = `Shared fixture ${randomUUID().slice(0, 8)}`
-  const recipientName = (await readFile('/fixture/recipient-name', 'utf8')).trim()
+  const recipientName = fixture ? 'Erin Editor' : (await readFile('/fixture/recipient-name', 'utf8')).trim()
   const owner = await signIn('owner')
   // Owner creates the book and grants edit access by keyboard selection in the recipient picker.
   await manage(owner.page)
@@ -64,7 +76,7 @@ try {
   await dialog.getByLabel('Permission').selectOption('edit')
   await dialog.getByRole('button', {name:'Save access'}).click()
   await dialog.getByText(`${recipientName}`, {exact:false}).first().waitFor()
-  await dialog.getByText('Can edit contacts', {exact:false}).waitFor()
+  await dialog.locator('span').filter({hasText:recipientName}).filter({hasText:'Can edit contacts'}).waitFor()
   console.log('PASS owner discovered the recipient by label and granted edit access by keyboard')
 
   // Editor: writes contacts, has no sharing or deletion controls.
@@ -88,7 +100,7 @@ try {
   await dialog.getByRole('button', {name:'Change access'}).click()
   await dialog.getByLabel('Permission').selectOption('view')
   await dialog.getByRole('button', {name:'Save access'}).click()
-  await dialog.getByText('Can view contacts', {exact:false}).waitFor()
+  await dialog.locator('span').filter({hasText:recipientName}).filter({hasText:'Can view contacts'}).waitFor()
   await recipient.page.reload()
   await choose(recipient.page, book)
   await recipient.page.getByText('View-only shared book').waitFor()
@@ -126,6 +138,9 @@ try {
   await confirm.getByRole('button', {name:'Confirm deletion'}).click()
   await confirm.getByText('Move or delete the contacts in this address book before deleting it.').waitFor()
   await confirm.getByRole('button', {name:'Cancel'}).click()
+  // The editor created the contact while the owner had the sharing dialog open.
+  await owner.page.reload()
+  await choose(owner.page, book)
   await owner.page.getByRole('button', {name:'Shared Browser Card', exact:true}).click()
   await owner.page.getByRole('button', {name:'Delete contact', exact:true}).click()
   await owner.page.getByRole('dialog', {name:'Delete contact'}).getByRole('button', {name:'Confirm deletion'}).click()

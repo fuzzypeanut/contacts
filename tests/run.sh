@@ -14,7 +14,7 @@ authorization=${FP_TEST_AUTHORIZATION_IMAGE:?Set FP_TEST_AUTHORIZATION_IMAGE, or
 contacts=${FP_TEST_CONTACTS_IMAGE:?Set FP_TEST_CONTACTS_IMAGE, or run bash tests/compat.sh}
 compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
 cleanup() {
-    docker rm -f "$project-contacts" "$project-authorization" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-browser-fixture" "$project-contacts" "$project-authorization" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
@@ -77,6 +77,10 @@ migrate_contacts "$contacts"
 docker run -d --name "$project-contacts" --network "${project}_postgres" --network-alias client \
     --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" -v "$root/client:/fixture:ro" "$contacts" >/dev/null
 logs() { docker logs "$project-contacts"; docker logs "$project-authorization"; docker logs "$project-identity"; exit 1; }
+if [[ "${FP_CONTACTS_SIGNED_BROWSER:-0}" == 1 ]]; then
+    source tests/signed-browser.sh
+    exit 0
+fi
 fixture crud || { docker logs "$project-contacts"; docker logs "$project-authorization"; exit 1; }
 docker restart "$project-contacts" >/dev/null
 fixture persisted

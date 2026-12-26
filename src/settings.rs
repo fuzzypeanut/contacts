@@ -151,9 +151,11 @@ impl Sharing {
     fn layer(&self) -> Option<OverrideLayer> {
         self.allowed.map(|value| OverrideLayer { value: json!(value), locked:self.locked })
     }
+    fn values(&self) -> Value {
+        match self.layer() { Some(layer) => json!({(SHARING):layer}), None => json!({}) }
+    }
     fn snapshot(&self) -> Response {
-        let values = match self.layer() { Some(layer) => json!({(SHARING):layer}), None => json!({}) };
-        Json(json!({"revision":self.revision, "values":values})).into_response()
+        Json(json!({"revision":self.revision, "values":self.values()})).into_response()
     }
 }
 
@@ -207,10 +209,23 @@ async fn policy(app: &App, headers: HeaderMap, permission: Permission, write: Op
     let server = permission == Permission::Server;
     let scope = if server { "" } else { &who.organization_id };
     let Some(change) = write else {
+        let mut tx = app.db.begin().await?;
+        // Policy writes also lock this row, so both layers describe one policy.
+        let top: Sharing = sqlx::query_as(
+            "SELECT revision,allowed,locked FROM contact_sharing_setting WHERE scope='' FOR SHARE")
+            .fetch_one(&mut *tx).await?;
+        if server { return Ok(top.snapshot()); }
         let stored: Sharing = sqlx::query_as(
             "SELECT revision,allowed,locked FROM contact_sharing_setting WHERE scope=$1")
-            .bind(scope).fetch_optional(&app.db).await?.unwrap_or_default();
-        return Ok(stored.snapshot());
+            .bind(scope).fetch_optional(&mut *tx).await?.unwrap_or_default();
+        let mut result = json!({"revision":stored.revision, "values":stored.values()});
+        if crate::single(&headers, "x-fp-include-inherited") == Some("server") {
+            result["inherited"] = top.values();
+        }
+        if crate::single(&headers, "x-fp-include-shared-books") == Some("count") {
+            result["existingSharedBooks"] = json!(shared_count(&mut tx, scope).await?);
+        }
+        return Ok(Json(result).into_response());
     };
     let request = uuid(&change.request_id)?;
     let allowed = change.values.layer.as_ref().map(|v| v.value);
@@ -260,10 +275,14 @@ pub async fn set_organization(State(app): State<Arc<App>>, headers: HeaderMap, b
     policy(&app, headers, Permission::Organization, Some(body.map_err(|_| INVALID)?.0)).await
 }
 
+async fn shared_count(db: &mut PgConnection, org: &str) -> Result<i64,Fault> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM address_book WHERE organization=$1 AND access <> 'private'")
+        .bind(org).fetch_one(db).await?)
+}
+
 pub async fn count(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, Fault> {
     let who = admin(&app, &headers, Permission::Organization, None).await?;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM address_book WHERE organization=$1 AND access <> 'private'")
-        .bind(who.organization_id).fetch_one(&app.db).await?;
+    let count = shared_count(&mut *app.db.acquire().await?, &who.organization_id).await?;
     Ok(Json(json!({"count":count})).into_response())
 }
 

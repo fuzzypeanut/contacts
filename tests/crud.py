@@ -118,10 +118,11 @@ def token(org, who, **extra):
         signed = run("openssl","pkeyutl","-sign","-rawin","-inkey","issuer.pem","-in",message.name)
     return payload + "." + encoded(signed)
 
-def request(method="GET", id=None, fields=None, revision=None, key=None, org="org-first", who=actor, expected=200, params=None, path="contacts", bearer=None, started=None):
+def request(method="GET", id=None, fields=None, revision=None, key=None, org="org-first", who=actor, expected=200, params=None, path="contacts", bearer=None, started=None, extra_headers=None):
     tls = ssl.create_default_context(cafile=root/"ca.crt")
     tls.load_cert_chain(root/"tls.crt",root/"tls.key")
     headers = {"Authorization":"Bearer "+(bearer or token(org, who)),"Content-Type":"application/json"}
+    headers.update(extra_headers or {})
     if method != "GET":
         headers["Idempotency-Key"] = key or str(uuid4())
     if revision is not None:
@@ -394,9 +395,9 @@ def settings_admin():
     setting = "org.fuzzypeanut.contacts.organization-sharing"
     book_setting = "org.fuzzypeanut.contacts.new-contact-book"
     server, organization = "settings/server", "settings/organization"
-    def admin(path, fields=None, expected=200, who=actor):
+    def admin(path, fields=None, expected=200, who=actor, headers=None):
         return request("PUT" if fields else "GET", path=path, fields=fields, expected=expected, who=who,
-                       bearer=token("org-first",who,delegated_by="admin-gateway"))
+                       bearer=token("org-first",who,delegated_by="admin-gateway"), extra_headers=headers)
     def change(value, revision=0, locked=False):
         layer = {"value":value,"locked":locked} if value is not None else None
         return {"requestId":str(uuid4()), "revision":revision, "values":{setting:layer}}
@@ -422,11 +423,17 @@ def settings_admin():
     create("edit", 403)
     request("PUT",private["id"],{"name":"Changed","access":"view"},revision=1,path="books",expected=403)
     assert admin(count)["count"] == before + 1
+    metadata = {"X-FP-Include-Inherited":"server","X-FP-Include-Shared-Books":"count"}
+    assert admin(organization,headers=metadata) == {"revision":0, "values":{}, "existingSharedBooks":before+1,
+        "inherited":{setting:{"value":False,"locked":False}}}
+    assert admin(organization) == {"revision":0, "values":{}}
+    assert admin(server,headers=metadata) == admin(server)
+    admin(organization,who=other,headers=metadata,expected=403)
     assert visible(other)[retained["id"]]["role"] == "view"
     request("PUT",retained["id"],{"name":"Retained","access":"view"},revision=1,path="books")
     request("PUT",retained["id"],{"name":"Retained","access":"edit"},revision=2,path="books",expected=403)
     admin(organization, change(True,locked=True), 400)
-    admin(organization, change(True))
+    assert admin(organization, change(True), headers=metadata) == {"revision":1,"values":{setting:{"value":True,"locked":False}}}
     assert effective() == {"value":True,"source":"organization","locked":False}
     shared = create("edit")
     admin(server,change(False,1,True))
@@ -1398,7 +1405,12 @@ def carddav_adversarial():
     assert not responses(body) and elapsed < 10, elapsed
     print(f"PASS CardDAV adversarial parser, report and filter budgets; unindexed text-match over 25,000 contacts took {elapsed:.2f}s")
 
-if sys.argv[1] == "prepare":
+if sys.argv[1] == "browser_fixture":
+    from browser_fixture import serve
+    wait_for_contacts()
+    serve({"owner":("org-first", actor), "recipient":("org-first",editor),
+           "unrelated":("org-first",other), "foreign":("org-second",foreign)}, token)
+elif sys.argv[1] == "prepare":
     prepare()
 elif sys.argv[1] == "crud":
     test()

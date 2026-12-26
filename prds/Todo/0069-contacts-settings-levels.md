@@ -63,7 +63,7 @@ The first increment uses migration 0016. Land after the 0055 import migration 00
 
 ### Local verification, 2026-12-26
 
-Tested migrations 0016 and 0017 against Contacts main `29eb1e7` and platform `4d7febda3425cd5e24d0e1f4605308411d69214f`. The SDK, design system and compatibility pin moved together for the separately authorized settings operations. This branch and import migration 0015 were verified separately. Resolve both manifest migration targets to 0017 when integrating them.
+Tested migrations 0016 and 0017 against Contacts main `29eb1e7` and platform `4d7febda3425cd5e24d0e1f4605308411d69214f`. The SDK, design system and compatibility pin moved together for the separately authorized settings operations. The integration branch includes import migration 0015 and settings migrations 0016 and 0017. Both package manifests target 0017.
 
 The combined `bash tests/compat.sh pinned service` run passed 29 Rust tests before Docker lost an intermediate image while packaging the runtime. The following checks passed separately using tagged images and the same platform revision.
 
@@ -71,4 +71,5 @@ The combined `bash tests/compat.sh pinned service` run passed 29 Rust tests befo
 - `docker build --target build -f Web.Dockerfile -t fp-contacts-0069-local-web-build .` built the module with zero Svelte errors or warnings.
 - `bash tests/manifest.sh` with FP_PLATFORM_DIR and FP_TEST_DIST pointing to the pinned platform and built module validated the signed packages and all five settings operations.
 - `bash tests/run.sh` with the pinned platform, candidate Contacts, platform Authorization and previous Contacts images passed the retained-data upgrade and full service suite. This includes the sharing override matrix, authorization and replay checks, stale preference fallback, raw private diagnosis and protected journals.
-- The two browser scripts passed Node syntax checks. Their signed Shell runs, the Registry installation and CI remain open. The administrator count endpoint still needs platform presentation. Diagnosis uses the shared private setting result and never sends a book name.
+- On the integrated branch the runtime build passed all 29 Rust tests. With tagged images, `bash tests/manifest.sh` and `bash tests/run.sh` passed again, including the upgrade from main and the optional inherited server override and shared-book count on authorized organization reads. PUT receipts retain their original shape. Diagnosis uses the private setting result and never sends a book name.
+- `FP_CONTACTS_SIGNED_BROWSER=1 bash tests/run.sh` passed both Chromium workflows using the [isolated browser setup](../../compat/README.md). The editor saved a preferred book, created a contact there and saw a fallback notice after revocation. The owner could only delete the empty book. The test used the real Shell frontend and signed Contacts module with a synthetic session, catalog and routing fixture. Live Gateway and Registry installation, integrated administrator display and CI remain open.

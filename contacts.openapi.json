@@ -38,6 +38,12 @@
     "/api/v1/plugins/org.fuzzypeanut.contacts/settings/organization": {
       "get": {
         "operationId": "readOrganizationSettings",
+        "parameters": [
+          {"in": "header", "name": "X-FP-Include-Inherited", "schema": {"type": "string", "enum": ["server"]},
+           "description": "Include inherited with the server override and lock, or an empty object when unset."},
+          {"in": "header", "name": "X-FP-Include-Shared-Books", "schema": {"type": "string", "enum": ["count"]},
+           "description": "Include existingSharedBooks, the count of organization-wide books in the current organization."}
+        ],
         "responses": {"200": {"description": "Settings v1 snapshot."}, "403": {"description": "Permission denied."}}
       },
       "put": {
