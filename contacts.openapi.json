@@ -504,7 +504,7 @@
         ],
         "responses": {
           "200": {
-            "description": "CSV column inspection, a read-only import preview, or the import receipt."
+            "description": "CSV column inspection, a read-only import preview, or the import receipt. Preview rows include sourceChanged, a boolean comparing mapped fields with the first imported occurrence of this UID, or null when no baseline exists."
           },
           "default": {
             "description": "Versioned platform error"

@@ -245,6 +245,11 @@ try {
   assert.deepEqual(Object.keys(addresses[0]).sort(),['contactId','email','name'])
 
   await page.getByRole('button',{name:'Import or export',exact:true}).click()
+  const sourceCard = name => 'BEGIN:VCARD\r\nVERSION:3.0\r\nUID:preview-repeat\r\nFN:' + name + '\r\nEND:VCARD\r\n'
+  await migration.getByLabel('Import CSV or vCard').setInputFiles({name:'preview.vcf',mimeType:'text/vcard',
+    buffer:Buffer.from(sourceCard('First Contact') + sourceCard('Revised Contact'))})
+  await migration.getByRole('button',{name:'Preview import',exact:true}).click()
+  await migration.getByText(/Different details for the same source ID/).waitFor()
   await migration.getByRole('button',{name:'Export',exact:true}).click()
   await page.getByLabel('Export format').selectOption('vcard')
   const download = page.waitForEvent('download')

@@ -75,7 +75,7 @@ manifest = {
                     "requests": [{"id": action, "optional": False}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 250, "memoryMiB": 128},
-                  "storage": {"database": True}, "migration": {"targetRevision": "0014", "mode": "expand"}}],
+                  "storage": {"database": True}, "migration": {"targetRevision": "0015", "mode": "expand"}}],
     "registrations": {"routes": [{"id": "personal", "prefix": "/api/v1/plugins/" + plugin, "service": "api",
                                    "methods": ["GET", "POST", "PUT", "DELETE"], "permission": action,
                                    "contract": {"path": "/contacts.openapi.json", "digest": stage(api)}}],
