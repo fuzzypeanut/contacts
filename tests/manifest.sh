@@ -43,6 +43,11 @@ for candidate in (manifest, release):
 assert manifest["publisher"] == "org.fuzzypeanut" and manifest["id"].startswith("org.fuzzypeanut.") \
     and "org.example" not in json.dumps(manifest), (manifest["publisher"], manifest["id"])  # PRD 0040 R-12
 print("PASS both signed Contacts manifests validate against the platform manifest schema")
+assert [(s["id"], s["levels"], s["type"], s.get("rule"), s.get("private", False)) for s in manifest["settings"]] == [
+    ("org.fuzzypeanut.contacts.organization-sharing", ["server", "organization"], "boolean", "override", False),
+    ("org.fuzzypeanut.contacts.new-contact-book", ["personal"], "text", None, True),
+]
+print("PASS Contacts declares organization sharing and the private personal book in both packages")
 assert manifest["dependencies"] == [], manifest["dependencies"]
 route = manifest["registrations"]["routes"][0]
 provided = {c["id"]: c for c in manifest["capabilities"]["provided"]}

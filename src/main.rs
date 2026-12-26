@@ -1,4 +1,5 @@
 mod books;
+mod settings;
 mod categories;
 mod bulk;
 mod exchange;
@@ -420,6 +421,8 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route(PATH, any(contacts).layer(DefaultBodyLimit::max(320 * 1024)))
         .route(books::PATH, any(books::handle))
+        .route(settings::PERSONAL, axum::routing::get(settings::personal).put(settings::save))
+        .route(settings::EFFECTIVE, axum::routing::get(settings::effective))
         .route(sharing::PATH, axum::routing::get(sharing::list).post(sharing::change))
         .route(sharing::SEARCH, axum::routing::post(sharing::search).layer(DefaultBodyLimit::max(4096)))
         .route(categories::PATH, axum::routing::get(categories::suggest))

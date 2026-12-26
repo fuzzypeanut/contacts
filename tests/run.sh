@@ -99,6 +99,7 @@ fixture browsing
 fixture books
 fixture bulk
 fixture exchange
+fixture personal_book
 fixture guided_import
 # Only the original import and the changed-source no-op should create receipts.
 compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"

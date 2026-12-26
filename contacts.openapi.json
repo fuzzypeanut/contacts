@@ -5,6 +5,39 @@
     "version": "1.0.0"
   },
   "paths": {
+    "/api/v1/plugins/org.fuzzypeanut.contacts/settings/personal": {
+      "get": {
+        "operationId": "readPersonalSettings",
+        "responses": {"200": {"description": "Settings v1 snapshot for the delegated member."}}
+      },
+      "put": {
+        "operationId": "writePersonalSettings",
+        "description": "Settings v1 write. Supply the ID of a writable book as org.fuzzypeanut.contacts.new-contact-book or null to clear.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "additionalProperties": false, "required": ["revision", "requestId", "values"],
+          "properties": {
+            "revision": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "requestId": {"type": "string", "format": "uuid"},
+            "values": {
+              "type": "object", "additionalProperties": false, "required": ["org.fuzzypeanut.contacts.new-contact-book"],
+              "properties": {"org.fuzzypeanut.contacts.new-contact-book": {"type": ["string", "null"], "format": "uuid"}}
+            }
+          }
+        }}}},
+        "responses": {
+          "200": {"description": "Saved settings v1 snapshot."},
+          "400": {"description": "Invalid setting."},
+          "403": {"description": "Access denied."},
+          "409": {"description": "Stale revision or conflicting request ID."}
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.contacts/settings/effective": {
+      "get": {
+        "operationId": "readEffectiveSettings",
+        "responses": {"200": {"description": "Settings v1 effective personal destination, null if no writable choice remains."}}
+      }
+    },
     "/api/v1/plugins/org.fuzzypeanut.contacts/contacts": {
       "get": {
         "operationId": "readContacts",

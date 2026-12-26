@@ -211,7 +211,7 @@ try {
   await page.getByLabel('Book name').fill('Fixture project book')
   await page.getByRole('button',{name:'Save address book',exact:true}).click()
   await page.getByText('Address book saved.',{exact:true}).waitFor()
-  const bookPicker = page.getByRole('combobox',{name:/^Address book/})
+  const bookPicker = page.getByRole('combobox',{name:'Address book',exact:true})
   await bookPicker.selectOption({label:'Personal address book'})
   await page.getByRole('button',{name:'New contact',exact:true}).waitFor()
   await bookPicker.selectOption({label:'Fixture project book'})

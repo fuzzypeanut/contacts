@@ -74,7 +74,11 @@ try {
   await manage(recipient.page)
   assert.equal(await recipient.page.getByRole('button', {name:'Share address book'}).count(), 0)
   assert.equal(await recipient.page.getByRole('button', {name:'Delete address book'}).count(), 0)
+  await recipient.page.getByLabel('Address book for new contacts').selectOption({label:book})
+  await recipient.page.getByText('Address book preference saved.').waitFor()
+  await bookSelect(recipient.page).selectOption('')
   await recipient.page.getByRole('button', {name:'New contact', exact:true}).click()
+  await recipient.page.getByText('Adding to ' + book + '.').waitFor()
   await recipient.page.getByLabel('Display name', {exact:true}).fill('Shared Browser Card')
   await recipient.page.getByRole('button', {name:'Save contact', exact:true}).click()
   await recipient.page.getByRole('heading', {name:'Shared Browser Card', exact:true}).waitFor()
@@ -109,7 +113,10 @@ try {
   await recipient.page.getByText('That address book is no longer available to you. Showing your personal address book.').waitFor()
   assert.equal(await bookSelect(recipient.page).inputValue(), '')
   assert.ok(!(await options(recipient.page)).some(text => text.includes(book)))
-  console.log('PASS revoked selection falls back to the personal book with a notice')
+  await recipient.page.getByRole('button', {name:'New contact', exact:true}).click()
+  await recipient.page.getByText('Your preferred address book is unavailable. Using your personal address book.').waitFor()
+  assert.equal(await bookSelect(recipient.page).inputValue(), '')
+  console.log('PASS revoked selection and preference fall back to the personal book with a notice')
 
   // Deletion: refused while the book holds a contact, then allowed once it is empty.
   await dialog.getByRole('button', {name:'Close'}).click()

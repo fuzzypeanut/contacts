@@ -383,6 +383,48 @@ def suggestions():
     request(path="suggestions",params={**scope,"q":"recipient"},who=other,expected=404)
     print("PASS recipient suggestion data minimization, scope denial and sharing revocation")
 
+def personal_book():
+    personal = "settings/personal"
+    setting = "org.fuzzypeanut.contacts.new-contact-book"
+    def write(value, revision=0):
+        return {"revision":revision, "requestId":str(uuid4()), "values":{setting:value}}
+    def save(fields, expected=200):
+        return request("PUT", path=personal, fields=fields, who=editor, expected=expected)
+    def effective():
+        return request(path="settings/effective", who=editor)["values"][setting]
+
+    empty = {"revision":0, "values":{}}
+    assert request(path=personal, who=editor) == empty and effective() is None
+    book = request("POST", fields={"name":"Preferred destination","access":"private"}, path="books", expected=201)
+    target = book["id"]
+    choose = write(target)
+    save(choose, 403)
+    save(write("unknown"), 400)
+    save({**choose,"values":{}}, 400)
+    save({**choose,"values":{"unknown":target}}, 400)
+    save({**choose,"values":{setting:False}}, 400)
+    share(target, 0, granteeId=editor, role="edit")
+    chosen = {"revision":1,"values":{setting:target}}
+    assert save(choose) == chosen and request(path=personal, who=editor) == chosen
+    assert effective() == {"value":target, "source":"personal"}
+    assert request(path=personal) == empty
+    assert request(path=personal, who=editor, org="org-second") == empty
+    assert save(write(None), 409) == {"code":"STALE_REVISION"}
+    assert save({**choose,"values":{setting:None}},409) == {"code":"REQUEST_ID_REUSED"}
+    assert save(write(None,1)) == {"revision":2, "values":{}}
+    assert save(choose) == chosen and effective() is None
+    again = write(target,2)
+    assert save(again)["revision"] == 3
+    share(target, 1, granteeId=editor, role="view")
+    assert effective() is None
+    save(again,403)
+    request("DELETE", id=target, path="books", revision=book["revision"])
+    assert effective() is None
+    save(again,403)
+    assert save(write(None,3)) == {"revision":4,"values":{}}
+    print("PASS personal book scoping, replay, revoked access, deletion fallback and reset")
+
+
 def guided_import():
     book = request("POST", fields={"name":"Migration fixture","access":"private"}, path="books", expected=201)
     csv_scope = {"book":book["id"],"format":"csv"}
@@ -1302,7 +1344,7 @@ elif sys.argv[1] == "gallery":
     gallery()
 elif sys.argv[1] == "guided_import":
     guided_import()
-elif sys.argv[1] in ("legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
+elif sys.argv[1] in ("personal_book", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
         "carddav_options", "carddav_properties", "carddav_conditions", "carddav_preconditions", "carddav_vcard",
         "carddav_query", "carddav_copy_move", "carddav_expand", "carddav_acl", "carddav_adversarial"):
     globals()[sys.argv[1]]()

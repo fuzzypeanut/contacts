@@ -1,6 +1,6 @@
 # PRD 0069 — Contacts: settings levels
 
-Status: **Not started; proposed 2026-12-22.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Contacts. The owner froze Contacts feature expansion for PRD 0005 ([0055](0055-contacts-provider-migration.md)), so this needs the owner's exemption before it starts.
+Status: **Implementation in progress.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Contacts. The owner directed implementation of every non-Mail Todo PRD on 2026-12-26. This work treats that instruction as the exemption for 0069 from the PRD 0005 feature freeze.
 
 ## Current state
 
@@ -8,7 +8,7 @@ Contacts has no settings at any level. Each address book has its own sharing opt
 
 ## Settings
 
-Both are new and *proposed*.
+Both are new.
 
 | Setting | Level | Rule |
 | --- | --- | --- |
@@ -42,3 +42,14 @@ Removing the lock makes the organization's stored value apply again.
 ## Out of scope
 
 - Turning off connected devices for an organization. It affects credentials that Identity owns and needs its own design.
+
+## Increment verification
+
+| Criterion | Acceptance | Verification |
+| --- | --- | --- |
+| C-1 declarations | Both packages declare the same organization-wide sharing override and personal book reference. Neither grants administration rights. | tests/manifest.sh validates both signed manifests using the pinned schema and compares the declared settings. |
+| C-4 personal book | Save a writable book, clear it, and fall back visibly if access changes. | tests/crud.py and tests/browser.mjs |
+
+The first increment uses migration 0016. Land after the 0055 import migration 0015 to preserve migration order. The personal setting stores a book ID, including a stale selection until the owner clears or replaces it. The effective endpoint omits unavailable IDs by returning null. The editor falls back to the personal book with a notice. Clearing the choice restores the previous current-book behavior.
+
+`docker build --target test .` passed 29 tests and `docker build -f Web.Dockerfile .` passed with zero Svelte errors or warnings. The live Shell browser workflows have not run.
