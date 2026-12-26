@@ -12,6 +12,14 @@ Contacts supports structured profiles and photos, recently edited sorting, perso
 
 This repository owns Contacts for [FuzzyPeanut](https://github.com/fuzzypeanut/fuzzypeanut). Submit Contacts code, tests and application PRDs here only. The platform installer builds Contacts at the revision in its [suite manifest](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/compat/suite.json). For local integration, set `FP_COMPONENT_DIR_CONTACTS` to the absolute path of this checkout when running the platform installer. The installer still signs the package and submits it to the Registry.
 
+## Address book settings
+
+Choose **Manage Contacts → Address book for new contacts** to set a preferred writable destination. **Current address book** clears it. If the preferred book disappears or becomes read-only, opening a new contact switches to the personal book and displays a notice.
+
+Organization-wide sharing is allowed by default. A server lock takes precedence over the stored organization choice. Disabling sharing blocks new organization-wide grants and view-to-edit upgrades. Existing sharing, renames, reductions and named grants remain available.
+
+The [settings endpoints](contacts.openapi.json) require distinct administrative Gateway permissions for server management, organization management and diagnosis. Organization administrators can query `GET /books/organization-count` under the Contacts route prefix. The count excludes named grants. Diagnosis records the actor, member, organization and time, and reveals only whether the private preference is set.
+
 ## Develop and test
 
 You need Docker (with Compose), bash, git and tar. Everything else runs in pinned containers.

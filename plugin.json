@@ -24,6 +24,7 @@
     },
     {
       "id": "org.fuzzypeanut.contacts.new-contact-book",
+      "referenceType": "org.fuzzypeanut.contacts.address-book",
       "title": "Address book for new contacts",
       "description": "Choose a writable address book in Contacts for new contacts.",
       "levels": ["personal"],
@@ -88,7 +89,7 @@
         "database": true
       },
       "migration": {
-        "targetRevision": "0016",
+        "targetRevision": "0017",
         "mode": "expand"
       }
     }

@@ -47,6 +47,14 @@ assert [(s["id"], s["levels"], s["type"], s.get("rule"), s.get("private", False)
     ("org.fuzzypeanut.contacts.organization-sharing", ["server", "organization"], "boolean", "override", False),
     ("org.fuzzypeanut.contacts.new-contact-book", ["personal"], "text", None, True),
 ]
+assert manifest["settings"][1]["referenceType"] == "org.fuzzypeanut.contacts.address-book"
+settings = json.load(open("/contracts/settings/v1.openapi.json"))
+paths = json.load(open("/contacts/contacts.openapi.json"))["paths"]
+prefix = manifest["registrations"]["routes"][0]["prefix"].rstrip("/")
+for path, operations in settings["paths"].items():
+    assert set(paths[prefix + path]) == set(operations)
+    for verb, operation in operations.items():
+        assert operation["operationId"] == paths[prefix + path][verb]["operationId"]
 print("PASS Contacts declares organization sharing and the private personal book in both packages")
 assert manifest["dependencies"] == [], manifest["dependencies"]
 route = manifest["registrations"]["routes"][0]

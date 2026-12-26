@@ -48,6 +48,7 @@ docker run -d --name "$project-authorization" --network "${project}_postgres" --
     -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
     -e FP_SHARING_IDENTITY_CA_FILE=/run/fp/ca.crt -e FP_SHARING_IDENTITY_KEY_FILE=/run/fp/sharing-identity.key \
     -e FP_SHARING_CURSOR_KEY_FILE=/run/fp/sharing-cursor.key -e FP_GROUP_CHECK_POLICY_FILE=/run/fp/group-admission.json \
+    -e FP_DELEGATION_ISSUER=fixture-issuer -e FP_SETTINGS_GATEWAY_ISSUER=admin-gateway -e FP_SETTINGS_ADMIN_ORGANIZATION=org-first \
     -e FP_WORKLOAD_TRUST_FILE=/run/fp/trust -e FP_INSTALLATION_CEILING_FILE=/run/fp/ceiling "$authorization" >/dev/null
 migrate_contacts() {
     docker run --rm --network "${project}_postgres" -v "$root/client:/fixture:ro" \
@@ -100,6 +101,19 @@ fixture books
 fixture bulk
 fixture exchange
 fixture personal_book
+fixture settings_admin
+compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"
+    psql -X -Atq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL' | grep -qx t
+SELECT count(*)=2 AND bool_and(
+    actor='bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
+    AND member='5b0a6f8e-1c2d-4e3f-8a9b-0c1d2e3f4a51'
+    AND organization='org-first')
+    AND NOT has_table_privilege(current_user,'contact_settings_diagnosis','UPDATE, DELETE')
+    AND NOT has_table_privilege(current_user,'contact_sharing_mutation','UPDATE, DELETE')
+    AND NOT has_table_privilege(current_user,'contact_personal_book_mutation','UPDATE, DELETE')
+FROM contact_settings_diagnosis;
+SQL
+echo 'PASS only successful diagnosis reads are journaled and the runtime cannot change journal records'
 fixture guided_import
 # Only the original import and the changed-source no-op should create receipts.
 compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"

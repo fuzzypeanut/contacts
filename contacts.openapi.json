@@ -5,6 +5,79 @@
     "version": "1.0.0"
   },
   "paths": {
+    "/api/v1/plugins/org.fuzzypeanut.contacts/settings/server": {
+      "get": {
+        "operationId": "readServerSettings",
+        "responses": {"200": {"description": "Settings v1 snapshot."}, "403": {"description": "Permission denied."}}
+      },
+      "put": {
+        "operationId": "writeServerSettings",
+        "description": "Settings v1 override for org.fuzzypeanut.contacts.organization-sharing. Only the server may lock it.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "additionalProperties": false, "required": ["revision", "requestId", "values"],
+          "properties": {
+            "revision": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "requestId": {"type": "string", "format": "uuid"},
+            "values": {
+              "type": "object", "additionalProperties": false, "required": ["org.fuzzypeanut.contacts.organization-sharing"],
+              "properties": {"org.fuzzypeanut.contacts.organization-sharing": {
+                "type": ["object", "null"], "required": ["value"], "additionalProperties": false,
+                "properties": {"value": {"type": "boolean"}, "locked": {"type": "boolean", "default": false}}
+              }}
+            }
+          }
+        }}}},
+        "responses": {
+          "200": {"description": "Saved settings v1 snapshot."},
+          "400": {"description": "Invalid setting."},
+          "403": {"description": "Permission denied or locked."},
+          "409": {"description": "Stale revision or conflicting request ID."}
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.contacts/settings/organization": {
+      "get": {
+        "operationId": "readOrganizationSettings",
+        "responses": {"200": {"description": "Settings v1 snapshot."}, "403": {"description": "Permission denied."}}
+      },
+      "put": {
+        "operationId": "writeOrganizationSettings",
+        "description": "Settings v1 override for org.fuzzypeanut.contacts.organization-sharing. Only the server may lock it.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "additionalProperties": false, "required": ["revision", "requestId", "values"],
+          "properties": {
+            "revision": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "requestId": {"type": "string", "format": "uuid"},
+            "values": {
+              "type": "object", "additionalProperties": false, "required": ["org.fuzzypeanut.contacts.organization-sharing"],
+              "properties": {"org.fuzzypeanut.contacts.organization-sharing": {
+                "type": ["object", "null"], "required": ["value"], "additionalProperties": false,
+                "properties": {"value": {"type": "boolean"}, "locked": {"type": "boolean", "default": false}}
+              }}
+            }
+          }
+        }}}},
+        "responses": {
+          "200": {"description": "Saved settings v1 snapshot."},
+          "400": {"description": "Invalid setting."},
+          "403": {"description": "Permission denied or locked."},
+          "409": {"description": "Stale revision or conflicting request ID."}
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.contacts/settings/diagnosis/{member}": {
+      "get": {
+        "operationId": "readDiagnosisSettings",
+        "parameters": [{"name":"member","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}],
+        "responses": {"200":{"description":"Effective sharing policy and private preference presence."},"403":{"description":"Permission denied."}}
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.contacts/books/organization-count": {
+      "get": {
+        "operationId": "countOrganizationSharedBooks",
+        "responses": {"200":{"description":"Organization-wide shared book count."},"403":{"description":"Permission denied."}}
+      }
+    },
     "/api/v1/plugins/org.fuzzypeanut.contacts/settings/personal": {
       "get": {
         "operationId": "readPersonalSettings",

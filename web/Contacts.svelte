@@ -151,7 +151,12 @@
     await filter()
   }
 
-  function changeBook(book?:Book) {
+  const sharingSetting = 'org.fuzzypeanut.contacts.organization-sharing'
+  type Sharing = {value:boolean; source:'server'|'organization'; locked:boolean}
+  let sharing = $state<Sharing|null>(null)
+  async function changeBook(book?:Book) {
+    const effective = await context.request<{values:Record<string,Sharing|null>}>('/settings/effective')
+    sharing = effective.values[sharingSetting]
     editingBook = book
     bookName = book?.name ?? ''
     bookAccess = book?.access ?? 'private'
@@ -401,10 +406,13 @@
       <label>Who can access this book?
         <select bind:value={bookAccess}>
           <option value="private">Only me</option>
-          <option value="view">Organization members with Contacts access can view</option>
-          <option value="edit">Organization members with Contacts access can edit</option>
+          <option value="view" disabled={sharing?.value === false && (!editingBook || editingBook.access === 'private')}>Organization members with Contacts access can view</option>
+          <option value="edit" disabled={sharing?.value === false && editingBook?.access !== 'edit'}>Organization members with Contacts access can edit</option>
         </select>
       </label>
+      {#if sharing}
+        <p>Organization-wide sharing is {sharing.value ? 'on' : 'off'} in {sharing.source} settings.{sharing.locked ? ' The server has locked this setting.' : ''}</p>
+      {/if}
       <div class="fp-actions"><Button primary type="submit" disabled={pending}>Save address book</Button></div>
     </form>
   </Dialog>
@@ -472,9 +480,9 @@
               </label>
               {#if unavailable}<p>New contacts will use your personal address book until you choose another.</p>{/if}
             {/if}
-            <Button onclick={() => changeBook()} disabled={pending}>New address book</Button>
+            <Button onclick={() => void run(() => changeBook())} disabled={pending}>New address book</Button>
             {#if activeBook?.role === 'owner'}
-              <Button onclick={() => changeBook(activeBook)} disabled={pending}>Book settings</Button>
+              <Button onclick={() => void run(() => changeBook(activeBook))} disabled={pending}>Book settings</Button>
               <Button onclick={() => sharingDialog = true} disabled={pending}>Share address book</Button>
               <Button onclick={() => deleteBookDialog = true} disabled={pending}>Delete address book</Button>
             {/if}

@@ -53,3 +53,22 @@ Removing the lock makes the organization's stored value apply again.
 The first increment uses migration 0016. Land after the 0055 import migration 0015 to preserve migration order. The personal setting stores a book ID, including a stale selection until the owner clears or replaces it. The effective endpoint omits unavailable IDs by returning null. The editor falls back to the personal book with a notice. Clearing the choice restores the previous current-book behavior.
 
 `docker build --target test .` passed 29 tests and `docker build -f Web.Dockerfile .` passed with zero Svelte errors or warnings. The live Shell browser workflows have not run.
+
+### Administration and diagnosis
+
+| Criterion | Acceptance | Verification |
+| --- | --- | --- |
+| C-1, C-5 | The Gateway's administrative delegation plus the applicable settings grant is required on every call. Diagnosis records a view and returns only whether the private book preference is set. | settings_admin checks workspace refusal, member isolation and the exact diagnostic response |
+| C-2, C-3 | Existing organization shares stay usable. The SDK override resolver controls new sharing grants and organization writes under a server lock. Earlier organization settings take effect again on unlock. | settings_admin checks direct create, edit, lock, unlock and retained shares |
+
+### Local verification, 2026-12-26
+
+Tested migrations 0016 and 0017 against Contacts main `29eb1e7` and platform `4d7febda3425cd5e24d0e1f4605308411d69214f`. The SDK, design system and compatibility pin moved together for the separately authorized settings operations. This branch and import migration 0015 were verified separately. Resolve both manifest migration targets to 0017 when integrating them.
+
+The combined `bash tests/compat.sh pinned service` run passed 29 Rust tests before Docker lost an intermediate image while packaging the runtime. The following checks passed separately using tagged images and the same platform revision.
+
+- `docker build --target build -t fp-contacts-0069-local-build .` and `docker build -t fp-contacts-0069-local .` built the static service and ran the Rust suite.
+- `docker build --target build -f Web.Dockerfile -t fp-contacts-0069-local-web-build .` built the module with zero Svelte errors or warnings.
+- `bash tests/manifest.sh` with FP_PLATFORM_DIR and FP_TEST_DIST pointing to the pinned platform and built module validated the signed packages and all five settings operations.
+- `bash tests/run.sh` with the pinned platform, candidate Contacts, platform Authorization and previous Contacts images passed the retained-data upgrade and full service suite. This includes the sharing override matrix, authorization and replay checks, stale preference fallback, raw private diagnosis and protected journals.
+- The two browser scripts passed Node syntax checks. Their signed Shell runs, the Registry installation and CI remain open. The administrator count endpoint still needs platform presentation. Diagnosis uses the shared private setting result and never sends a book name.

@@ -153,6 +153,13 @@ async fn change(app: &App, who: &Claims, method: Method, id: Option<Uuid>, heade
     let book: Book = if let Some(id) = id {
         let revision = owned_revision(app, &mut tx, who, id).await?;
         if Some(revision) != expected { return Err(STALE); }
+        if !matches!(input.access, Access::Private) {
+            let previous: String = sqlx::query_scalar("SELECT access FROM address_book WHERE organization=$1 AND id=$2")
+                .bind(&who.organization_id).bind(id).fetch_one(&mut *tx).await?;
+            if previous == "private" || (previous == "view" && matches!(input.access, Access::Edit)) {
+                crate::settings::require_sharing(&mut tx, &who.organization_id).await?;
+            }
+        }
         sqlx::query_as("UPDATE address_book SET name=$4,access=$5,revision=revision+1
             WHERE organization=$1 AND id=$2 AND owner=$3 RETURNING id,name,access,revision,true AS owned,'owner' AS role")
             .bind(&who.organization_id).bind(id).bind(who.sub).bind(name).bind(input.access.value()).fetch_one(&mut *tx).await?
@@ -161,6 +168,9 @@ async fn change(app: &App, who: &Claims, method: Method, id: Option<Uuid>, heade
             .bind(format!("book-limit/{}",who.organization_id)).execute(&mut *tx).await?;
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM address_book WHERE organization=$1")
             .bind(&who.organization_id).fetch_one(&mut *tx).await?;
+        if !matches!(input.access, Access::Private) {
+            crate::settings::require_sharing(&mut tx, &who.organization_id).await?;
+        }
         if count >= 500 { return Err(Fault(StatusCode::CONFLICT,"BOOK_LIMIT","The organization has reached its address-book limit.")); }
         sqlx::query_as("INSERT INTO address_book (organization,id,owner,name,access) VALUES ($1,$2,$3,$4,$5)
             RETURNING id,name,access,revision,true AS owned,'owner' AS role")

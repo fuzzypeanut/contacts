@@ -62,7 +62,8 @@ def prepare():
     workload = "fp.workload." + "0"*64
     write("trust", {"fixture-issuer": {"public_key_file":"/run/fp/issuer.pub","scopes":["authorization:check"]},
         workload: {"public_key_file":"/run/fp/readiness.pub","scopes":["authorization:sharing-directory"]}})
-    write("ceiling", {"allow":[action]})
+    admin_actions = ["platform.settings.server.manage","platform.settings.organization.manage","platform.settings.diagnose"]
+    write("ceiling", {"allow":[action,*admin_actions]})
     # The same actor has the same route permission in every organization. Only org-first has the sharing accounts.
     def policy(org, accounts):
         return dict(organization={"allow":[action]}, groups={},
@@ -71,6 +72,12 @@ def prepare():
     write("policy-org-second", policy("org-second", (actor, other, editor, foreign)))
     write("policy-org-legacy", policy("org-legacy", (actor, other)))
     first = policy("org-first", first_org)
+    first["organization"]["allow"].extend(admin_actions)
+    first["members"][actor]["scopes"]["allow"].extend(admin_actions)
+    org_resource = dict(organizationId="org-first", owner="fp.authorization", type="platform.organization",
+                        id="org-first", capabilityVersion="1.0.0")
+    first["entitlements"].extend(dict(actorId=actor,action=name,effect="allow",resource=org_resource)
+                                 for name in admin_actions)
     first["groups"][team] = {}
     first["members"][member]["groupIds"] = [team]
     first["sharing_directory"] = {"visibleAccounts": list(first_org), "visibleGroups": {team: "Contacts team"}}
@@ -382,6 +389,75 @@ def suggestions():
     request("PUT",id=book["id"],fields={"name":"Recipient share","access":"private"},revision=1,path="books")
     request(path="suggestions",params={**scope,"q":"recipient"},who=other,expected=404)
     print("PASS recipient suggestion data minimization, scope denial and sharing revocation")
+
+def settings_admin():
+    setting = "org.fuzzypeanut.contacts.organization-sharing"
+    book_setting = "org.fuzzypeanut.contacts.new-contact-book"
+    server, organization = "settings/server", "settings/organization"
+    def admin(path, fields=None, expected=200, who=actor):
+        return request("PUT" if fields else "GET", path=path, fields=fields, expected=expected, who=who,
+                       bearer=token("org-first",who,delegated_by="admin-gateway"))
+    def change(value, revision=0, locked=False):
+        layer = {"value":value,"locked":locked} if value is not None else None
+        return {"requestId":str(uuid4()), "revision":revision, "values":{setting:layer}}
+    def create(access, expected=201):
+        return request("POST", path="books", fields={"name":"Sharing fixture", "access":access}, expected=expected)
+    def effective():
+        return request(path="settings/effective")["values"][setting]
+    diagnose = "settings/diagnosis/" + editor
+    count = "books/organization-count"
+    for path in (server, organization, diagnose, count):
+        request(path=path, expected=403)
+        admin(path, expected=403, who=other)
+    admin("settings/diagnosis/" + foreign, expected=403)
+    assert admin(server) == admin(organization) == {"revision":0, "values":{}}
+    assert effective() is None
+    before = admin(count)["count"]
+    retained = create("view")
+    private = create("private")
+    off = change(False)
+    assert admin(server, off)["revision"] == 1
+    assert admin(server, change(True), 409) == {"code":"STALE_REVISION"}
+    request("PUT", path=server, fields=off, expected=403)
+    create("edit", 403)
+    request("PUT",private["id"],{"name":"Changed","access":"view"},revision=1,path="books",expected=403)
+    assert admin(count)["count"] == before + 1
+    assert visible(other)[retained["id"]]["role"] == "view"
+    request("PUT",retained["id"],{"name":"Retained","access":"view"},revision=1,path="books")
+    request("PUT",retained["id"],{"name":"Retained","access":"edit"},revision=2,path="books",expected=403)
+    admin(organization, change(True,locked=True), 400)
+    admin(organization, change(True))
+    assert effective() == {"value":True,"source":"organization","locked":False}
+    shared = create("edit")
+    admin(server,change(False,1,True))
+    assert admin(server,off)["revision"] == 1
+    admin(organization,change(True,1),403)
+    create("view",403)
+    assert visible(other)[shared["id"]]["role"] == "edit"
+    admin(server,change(True,2))
+    admin(organization,change(False,1))
+    create("view",403)
+    admin(server,change(True,3,True))
+    assert effective() == {"value":True,"source":"server","locked":True}
+    last = create("view")
+    admin(server,change(None,4))
+    create("view",403)
+    secret = request("POST",path="books",who=editor,fields={"name":"Private choice","access":"private"},expected=201)
+    def choose(book):
+        revision = request(path="settings/personal",who=editor)["revision"]
+        request("PUT",path="settings/personal",who=editor,fields={"revision":revision,"requestId":str(uuid4()),
+            "values":{book_setting:book}})
+    choose(secret["id"])
+    assert admin(diagnose) == {"values":{book_setting:{"private":True,"set":True},
+        setting:{"value":False,"locked":False,"source":"organization"}}}
+    choose(None)
+    assert admin(diagnose)["values"][book_setting] == {"private":True,"set":False}
+    admin(organization,change(None,2))
+    for book in (shared, last, private, retained):
+        request("DELETE", book["id"], revision=2 if book==retained else 1, path="books")
+    request("DELETE",secret["id"], revision=1, path="books",who=editor)
+    print("PASS server and organization overrides, lock restoration, retained shares, admin permissions and private diagnosis")
+
 
 def personal_book():
     personal = "settings/personal"
@@ -1344,7 +1420,7 @@ elif sys.argv[1] == "gallery":
     gallery()
 elif sys.argv[1] == "guided_import":
     guided_import()
-elif sys.argv[1] in ("personal_book", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
+elif sys.argv[1] in ("settings_admin", "personal_book", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
         "carddav_options", "carddav_properties", "carddav_conditions", "carddav_preconditions", "carddav_vcard",
         "carddav_query", "carddav_copy_move", "carddav_expand", "carddav_acl", "carddav_adversarial"):
     globals()[sys.argv[1]]()
