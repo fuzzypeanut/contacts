@@ -31,7 +31,8 @@ the retained contact and creation receipt through the Gateway. For live runs of 
 Run `bash tests/compat.sh pinned browser` for isolated Chromium coverage. This builds the Shell frontend,
 Contacts, Authorization and the browser image. A disposable test publisher signs a package and verifies it
 before Chromium loads the module. A loopback fixture supplies synthetic accounts, session, catalog,
-appearance and route delegation. Contacts, Authorization and PostgreSQL process the application requests.
+appearance and route delegation. The administrative Shell's settings pages get the signed declarations and
+Contacts' own answers through a stand-in for the administrative Gateway. Contacts, Authorization and PostgreSQL process the application requests.
 The fixture shares a network namespace with Chromium and publishes no host ports. It does not exercise
 Registry admission, real sign-in, Gateway policy enforcement or the optional CardDAV enrollment flow.
 

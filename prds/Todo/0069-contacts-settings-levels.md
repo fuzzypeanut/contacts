@@ -1,6 +1,6 @@
 # PRD 0069 — Contacts: settings levels
 
-Status: **Implemented in this repository. C-2 is open until the platform shows the shared-book count, and C-1 must be rechecked when the platform pin moves.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Contacts. See [Status by requirement](#status-by-requirement).
+Status: **Implemented and verified locally; waiting for hosted CI, including the installation test that checks C-2 through the real administrative Gateway.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Contacts. See [Status by requirement](#status-by-requirement).
 
 ## Current state
 
@@ -19,11 +19,11 @@ Both are new.
 
 | ID | Measurable acceptance criterion | Verification |
 | --- | --- | --- |
-| C-1 | Contacts declares the settings above and implements settings v1, including diagnosis. | Shared contract fixtures |
-| C-2 | The API checks the effective value of the sharing setting under 0066's `override` rule. A server value of off is a default that an organization can turn on, unless the server locks it. While the effective value is off, the API refuses to create such a book or change one to it. Books already shared that way stay shared, and administrators see how many there are. | Service, calling the API directly, for every row [below](#effective-sharing-value); browser |
+| C-1 | Met | `tests/manifest.sh` validates the declarations in both signed packages and the settings operations. `tests/settings_wire.py` validates the service's recorded requests and responses on every settings v1 operation against the contract at the pinned platform commit, including the built-in sharing default with a null source. Contacts declares no diagnostic test, so it does not serve that optional route. |
+| C-2 | Met locally, hosted check pending | `settings_admin` in `tests/crud.py` calls the API for every row of the table, for creating a book and changing one, and checks retained shares and the count. `tests/browser-sharing.mjs` checks the disabled choices, the reason, the refusal with a dialog already open, retained shares and the organization override. `tests/browser-settings.mjs` opens the platform's real Server and Organization settings pages: administrators see how many books are shared before and after turning sharing off, and a server lock overrides the organization's choice until it is removed. The Gateway is a fixture there. `tests/install-browser.mjs` repeats the count and the off and on steps on an installed platform with the real Gateway. It runs only in hosted CI. |
 | C-3 | Sharing is on by default, so an upgrade changes nothing. | Migration test |
 | C-4 | New contacts go to the member's chosen book. If it was deleted or is no longer writable, Contacts uses the current default and says so. | Service and browser |
-| C-5 | Diagnosis shows the chosen book's name only if the administrator can already see that book. It shows no contacts. | Service, including the raw response |
+| C-5 | Met with the provisional answer above | `settings_admin` compares the complete diagnostic response, which holds only whether the preference is set. `tests/browser-settings.mjs` checks the raw response behind the platform's Member settings page for the book's name and ID. |
 
 ## Effective sharing value
 
@@ -64,11 +64,9 @@ These were chosen during implementation, not by the owner. Each takes the more r
 | C-4 | Met | `personal_book` covers saving, clearing, revoked access and deletion. The browser creates a contact in the chosen book and sees the fallback notice after revocation and after deletion. |
 | C-5 | Met with the provisional answer above | `settings_admin` compares the complete diagnostic response, which holds only whether the preference is set. |
 
-### Platform work this depends on (0066)
+### Platform work this depended on (0066)
 
-The administrative Gateway routes for application settings are merged ([platform PR 257](https://github.com/fuzzypeanut/fuzzypeanut/pull/257)). Still open on 2026-12-27:
-
-- [Platform PR 258](https://github.com/fuzzypeanut/fuzzypeanut/pull/258) adds the Server and Organization settings pages, member diagnosis and the number of books already shared with the organization, shown beside the setting. It reads `existingSharedBooks` from the organization settings route, which Contacts already returns. **C-2 closes when it is merged and checked against Contacts.** Until then administrators have no page for these settings.
+The administrative Gateway routes ([platform PR 257](https://github.com/fuzzypeanut/fuzzypeanut/pull/257)), the Server, Organization and Member settings pages with the shared-book count ([PR 258](https://github.com/fuzzypeanut/fuzzypeanut/pull/258)) and the built-in default rule ([PR 261](https://github.com/fuzzypeanut/fuzzypeanut/pull/261)) are merged. `compat/suite.json` pins platform `86a06ec2c400fe5d27645208909320ab81c4a02c`, which contains all three.
 
 ## Behavior
 
@@ -79,11 +77,10 @@ The administrative Gateway routes for application settings are merged ([platform
 
 ## Verification
 
-Run on 2026-12-27, Linux AMD64, against platform `4d7febda3425cd5e24d0e1f4605308411d69214f`:
+Run on 2026-12-27, Linux AMD64, against platform `86a06ec2c400fe5d27645208909320ab81c4a02c`:
 
-- `bash tests/compat.sh pinned service` passed: unit tests, both signed manifests, the upgrade from `main`, the full service suite and 44 recorded settings exchanges on all eight settings v1 operations.
-- The isolated browser suite passed with the real Shell frontend, Contacts, Authorization and PostgreSQL. Session, catalog and Gateway are fixtures (`compat/README.md`). Its first run failed in the older bulk-label step, because `tests/browser.mjs` did not wait for a delayed list refresh. The test now waits for it.
-- After sharing's built-in default was given a null source, `tests/manifest.sh`, `tests/run.sh` with the upgrade from `main` at `663051e`, and the isolated browser suite passed again on tagged images. 47 settings exchanges matched the pinned contract, and 10 built-in defaults were reported as not checked by it. The effective and diagnostic responses for an unset installation were validated separately against the contract on platform branch `finish/0066-diagnostic-test`.
-- `bash tools/licenses.sh` passed with no change to the license file.
+- The service suite passed, including the upgrade from `main` at `663051e`. 47 recorded settings exchanges on all eight operations and 10 built-in defaults match the contract.
+- The isolated browser suite passed with the real Shell frontend, both workspace and administrative, Contacts, Authorization and PostgreSQL. Session, catalog and both Gateways are fixtures (`compat/README.md`).
+- `tests/manifest.sh`, the Rust unit tests and `tools/licenses.sh` passed.
 
-Not run: installation through Registry admission, the real administrative Gateway and Shell pages, and hosted CI. The compatibility workflow now also runs the browser suite.
+Not run locally: installation through Registry admission and the real administrative Gateway. `tests/install.sh` installs a whole platform and runs only in hosted CI.

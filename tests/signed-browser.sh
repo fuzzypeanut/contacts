@@ -33,7 +33,7 @@ for _ in range(60):
         time.sleep(.5)
 else:
     raise SystemExit("Browser fixture did not start")' || { docker logs "$project-browser-fixture"; exit 1; }
-for workflow in browser browser-sharing; do
+for workflow in browser browser-sharing browser-settings; do
     docker run --rm --network "container:$project-browser-fixture" \
         -v "$PWD/tests/$workflow.mjs:/fixture-test/$workflow.mjs:ro" --entrypoint node \
         "$FP_TEST_BROWSER_IMAGE" "/fixture-test/$workflow.mjs" --isolated || {

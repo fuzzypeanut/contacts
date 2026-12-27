@@ -52,6 +52,10 @@ settings = json.load(open("/contracts/settings/v1.openapi.json"))
 paths = json.load(open("/contacts/contacts.openapi.json"))["paths"]
 prefix = manifest["registrations"]["routes"][0]["prefix"].rstrip("/")
 for path, operations in settings["paths"].items():
+    # The diagnostic test route exists only for a setting that declares a test. Contacts declares none.
+    if path.startswith("/settings/diagnosis/{member}/test/"):
+        assert not any("test" in setting for setting in manifest["settings"])
+        continue
     assert set(paths[prefix + path]) == set(operations)
     for verb, operation in operations.items():
         assert operation["operationId"] == paths[prefix + path][verb]["operationId"]
