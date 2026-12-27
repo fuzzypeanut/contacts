@@ -1,6 +1,6 @@
 # PRD 0069 — Contacts: settings levels
 
-Status: **Implemented in this repository; C-2 is open until the platform shows the shared-book count.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Contacts. See [Status by requirement](#status-by-requirement).
+Status: **Implemented in this repository. C-2 is open until the platform shows the shared-book count, and C-1 must be rechecked when the platform pin moves.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Contacts. See [Status by requirement](#status-by-requirement).
 
 ## Current state
 
@@ -58,9 +58,9 @@ These were chosen during implementation, not by the owner. Each takes the more r
 
 | ID | State | Evidence |
 | --- | --- | --- |
-| C-1 | Met | `tests/manifest.sh` validates the declarations in both signed packages and the settings operations. `tests/settings_wire.py` validates the service's recorded requests and responses on every settings v1 operation against the platform contract. |
+| C-1 | Met against the pinned platform, except the built-in default | `tests/manifest.sh` validates the declarations in both signed packages and the settings operations. `tests/settings_wire.py` validates the service's recorded requests and responses on every settings v1 operation against the contract at the pinned platform commit. While no level sets sharing, Contacts returns `{"value":true,"source":null,"locked":false}`, as the newer contract requires ("Built-in defaults", platform branch `finish/0066-diagnostic-test`). The pinned contract cannot express a null source, so the pinned run reports that value as not checked. Recheck C-1 when the pin moves to a platform with that rule. |
 | C-2 | **Open: display to administrators** | `settings_admin` in `tests/crud.py` calls the API for every row of the table, for creating a book and changing one, and checks retained shares and the count. `tests/browser-sharing.mjs` checks the disabled choices, the reason, the refusal with a dialog already open, retained shares and the organization override. No released administration page shows the count yet, see below. |
-| C-3 | Met | `legacy_books` migrates a database written by the previous release. No setting is stored, existing books keep their access and a member can still share a book. |
+| C-3 | Met | `legacy_books` migrates a database written by the previous release. No setting is stored, sharing is reported as on by default, existing books keep their access and a member can still share a book. |
 | C-4 | Met | `personal_book` covers saving, clearing, revoked access and deletion. The browser creates a contact in the chosen book and sees the fallback notice after revocation and after deletion. |
 | C-5 | Met with the provisional answer above | `settings_admin` compares the complete diagnostic response, which holds only whether the preference is set. |
 
@@ -83,6 +83,7 @@ Run on 2026-12-27, Linux AMD64, against platform `4d7febda3425cd5e24d0e1f4605308
 
 - `bash tests/compat.sh pinned service` passed: unit tests, both signed manifests, the upgrade from `main`, the full service suite and 44 recorded settings exchanges on all eight settings v1 operations.
 - The isolated browser suite passed with the real Shell frontend, Contacts, Authorization and PostgreSQL. Session, catalog and Gateway are fixtures (`compat/README.md`). Its first run failed in the older bulk-label step, because `tests/browser.mjs` did not wait for a delayed list refresh. The test now waits for it.
+- After sharing's built-in default was given a null source, `tests/manifest.sh`, `tests/run.sh` with the upgrade from `main` at `663051e`, and the isolated browser suite passed again on tagged images. 47 settings exchanges matched the pinned contract, and 10 built-in defaults were reported as not checked by it. The effective and diagnostic responses for an unset installation were validated separately against the contract on platform branch `finish/0066-diagnostic-test`.
 - `bash tools/licenses.sh` passed with no change to the license file.
 
 Not run: installation through Registry admission, the real administrative Gateway and Shell pages, and hosted CI. The compatibility workflow now also runs the browser suite.

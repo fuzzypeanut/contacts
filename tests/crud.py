@@ -421,7 +421,10 @@ def settings_admin():
         admin(path, expected=403, who=other)
     admin("settings/diagnosis/" + foreign, expected=403)
     assert admin(server) == admin(organization) == {"revision":0, "values":{}}
-    assert effective() is None
+    # No level has set it: the built-in default, with no source, in both effective and diagnostic responses.
+    default = {"value":True,"source":None,"locked":False}
+    assert effective() == default
+    assert admin(diagnose) == {"values":{book_setting:{"private":True,"set":False}, setting:default}}
     before = admin(count)["count"]
     retained = create("view")
     private = create("private")
@@ -479,6 +482,7 @@ def settings_admin():
     choose(None)
     assert admin(diagnose)["values"][book_setting] == {"private":True,"set":False}
     admin(organization,change(None,2))
+    assert effective() == default and admin(diagnose)["values"][setting] == default
     for book in (shared, last, private, retained):
         request("DELETE", book["id"], revision=2 if book==retained else 1, path="books")
     request("DELETE",secret["id"], revision=1, path="books",who=editor)
@@ -778,7 +782,8 @@ def legacy_books():
     assert preview["knownSources"] == 1 and preview["rows"][0]["sourceChanged"] is None
     # Sharing stays allowed after the upgrade: no setting is stored and a member can still share a book.
     assert get(path="settings/effective")["values"] == {"org.fuzzypeanut.contacts.new-contact-book":None,
-                                                        "org.fuzzypeanut.contacts.organization-sharing":None}
+                                                        "org.fuzzypeanut.contacts.organization-sharing":
+                                                            {"value":True,"source":None,"locked":False}}
     shared = get(method="POST", path="books", fields={"name":"Shared after upgrade","access":"view"}, expected=201)
     assert shared["access"] == "view"
     get(method="DELETE", id=shared["id"], path="books", revision=1)

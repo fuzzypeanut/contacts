@@ -62,7 +62,7 @@ pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Resul
             Err(fault) => return Err(fault),
         }
     };
-    let policy = sharing(&mut tx, &who.organization_id).await?;
+    let policy = reported(sharing(&mut tx, &who.organization_id).await?);
     Ok(Json(json!({"values":{(BOOK):choice,(SHARING):policy}})).into_response())
 }
 
@@ -171,6 +171,11 @@ async fn sharing(db: &mut PgConnection, org: &str) -> Result<Option<OverrideResu
         "SELECT revision,allowed,locked FROM contact_sharing_setting WHERE scope=$1")
         .bind(org).fetch_optional(db).await?;
     Ok(resolve_override(&Layers { server:server.layer(), organization:local.and_then(|v| v.layer()), personal:None }))
+}
+
+// Sharing is on unless a level turns it off. Settings v1 reports a built-in default with a null source.
+fn reported(policy: Option<OverrideResult>) -> Value {
+    policy.map_or_else(|| json!({"value":true, "source":null, "locked":false}), |result| json!(result))
 }
 
 pub async fn require_sharing(db: &mut PgConnection, org: &str) -> Result<(), Fault> {
@@ -290,7 +295,7 @@ pub async fn count(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Re
 pub async fn diagnosis(State(app): State<Arc<App>>, headers: HeaderMap, Path(member): Path<Uuid>) -> Result<Response, Fault> {
     let who = admin(&app, &headers, Permission::Diagnose, Some(member)).await?;
     let mut tx = app.db.begin().await?;
-    let policy = sharing(&mut tx, &who.organization_id).await?;
+    let policy = reported(sharing(&mut tx, &who.organization_id).await?);
     let set: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM contact_personal_book WHERE organization=$1 AND actor=$2 AND book_id IS NOT NULL)")
         .bind(&who.organization_id).bind(member).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO contact_settings_diagnosis (organization,actor,member) VALUES ($1,$2,$3)")

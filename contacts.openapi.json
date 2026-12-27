@@ -75,7 +75,7 @@
       "get": {
         "operationId": "readDiagnosisSettings",
         "parameters": [{"name":"member","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}],
-        "responses": {"200":{"description":"Effective sharing policy and private preference presence."},"403":{"description":"Permission denied."}}
+        "responses": {"200":{"description":"Effective sharing policy, with a null source for the built-in default, and private preference presence."},"403":{"description":"Permission denied."}}
       }
     },
     "/api/v1/plugins/org.fuzzypeanut.contacts/books/organization-count": {
@@ -114,7 +114,7 @@
     "/api/v1/plugins/org.fuzzypeanut.contacts/settings/effective": {
       "get": {
         "operationId": "readEffectiveSettings",
-        "responses": {"200": {"description": "Settings v1 effective personal destination, null if no writable choice remains."}}
+        "responses": {"200": {"description": "Settings v1 effective values. The personal destination is null if no writable choice remains. Organization sharing is on with a null source while no level has set it."}}
       }
     },
     "/api/v1/plugins/org.fuzzypeanut.contacts/contacts": {

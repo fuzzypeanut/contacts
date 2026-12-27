@@ -154,6 +154,7 @@ try {
     const wide = `Organization fixture ${randomUUID().slice(0, 8)}`
     await manage(page)
     await page.getByRole('button', {name:'New address book'}).click()
+    await page.getByText('Organization-wide sharing is on by default.', {exact:true}).waitFor()
     await page.getByLabel('Book name').fill(wide)
     assert.deepEqual([await disabled('view'), await disabled('edit')], [false, false])
     await access.selectOption('view')

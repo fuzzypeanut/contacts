@@ -152,7 +152,7 @@
   }
 
   const sharingSetting = 'org.fuzzypeanut.contacts.organization-sharing'
-  type Sharing = {value:boolean; source:'server'|'organization'; locked:boolean}
+  type Sharing = {value:boolean; source:'server'|'organization'|null; locked:boolean}
   let sharing = $state<Sharing|null>(null)
   async function loadSharing() {
     const effective = await context.request<{values:Record<string,Sharing|null>}>('/settings/effective')
@@ -420,7 +420,7 @@
         </select>
       </label>
       {#if sharing}
-        <p>Organization-wide sharing is {sharing.value ? 'on' : 'off'} in {sharing.source} settings.{sharing.locked ? ' The server has locked this setting.' : ''}</p>
+        <p>Organization-wide sharing is {sharing.value ? 'on' : 'off'} {sharing.source ? `in ${sharing.source} settings` : 'by default'}.{sharing.locked ? ' The server has locked this setting.' : ''}</p>
       {/if}
       <div class="fp-actions"><Button primary type="submit" disabled={pending}>Save address book</Button></div>
     </form>

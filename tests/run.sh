@@ -112,7 +112,7 @@ docker run --rm --network bridge -v "$root/client/settings-wire.jsonl:/wire.json
     python -B /tests/settings_wire.py /contracts/settings/v1.openapi.json /wire.jsonl'
 compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"
     psql -X -Atq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL' | grep -qx t
-SELECT count(*)=2 AND bool_and(
+SELECT count(*)=4 AND bool_and(
     actor='bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
     AND member='5b0a6f8e-1c2d-4e3f-8a9b-0c1d2e3f4a51'
     AND organization='org-first')
