@@ -13,7 +13,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use crate::{App, Claims, Fault, Fields, INVALID, UNAVAILABLE, actor,
@@ -36,6 +36,10 @@ const REDIRECTS: usize = 3;
 const FLOW_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const CREDENTIAL_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const HELD: usize = 1000;
+/// Remote operations at once in the whole service. One person has at most one of them.
+const WORK: usize = 6;
+/// The longest one operation may take, with all its requests.
+const DEADLINE: Duration = Duration::from_secs(45);
 
 const DISABLED: Fault = Fault(StatusCode::FORBIDDEN, "IMPORT_SOURCE_DISABLED", "This import source is not available.");
 const DESTINATION: Fault = Fault(StatusCode::FORBIDDEN, "IMPORT_DESTINATION_DENIED", "This address is not an approved import source.");
@@ -43,6 +47,9 @@ const EXPIRED: Fault = Fault(StatusCode::CONFLICT, "IMPORT_SOURCE_EXPIRED", "Con
 const REFUSED: Fault = Fault(StatusCode::CONFLICT, "IMPORT_SOURCE_REFUSED", "The import source refused access.");
 const LIMITED: Fault = Fault(StatusCode::TOO_MANY_REQUESTS, "IMPORT_SOURCE_LIMITED", "The import source is busy. Try again later.");
 const FAILED: Fault = Fault(StatusCode::BAD_GATEWAY, "IMPORT_SOURCE_FAILED", "The import source did not answer correctly. Try again.");
+// Two kinds of failure a smaller page can avoid. Outside this module both are FAILED.
+const UNREADABLE: Fault = Fault(StatusCode::BAD_GATEWAY, "UNREADABLE", "");
+const SLOW: Fault = Fault(StatusCode::BAD_GATEWAY, "SLOW", "");
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -112,6 +119,16 @@ fn public(address: IpAddr) -> bool {
     }
 }
 
+/// An operator can pin a private address, but not this host, its link or a group of hosts.
+fn pinnable(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(address) => !(address.is_unspecified() || address.is_loopback() || address.is_link_local()
+            || address.is_multicast() || address.is_broadcast()),
+        IpAddr::V6(address) => !(address.is_unspecified() || address.is_loopback() || address.is_unicast_link_local()
+            || address.is_multicast()),
+    }
+}
+
 fn public_v4(address: Ipv4Addr) -> bool {
     let [a, b, c, _] = address.octets();
     !(address.is_private() || address.is_loopback() || address.is_link_local() || address.is_documentation()
@@ -166,6 +183,19 @@ pub(crate) struct Sources {
     flows: Mutex<HashMap<String, Flow>>,
     connections: Mutex<HashMap<Uuid, Arc<Connection>>>,
     work: Semaphore,
+    busy: Mutex<HashSet<(String, Uuid)>>,
+}
+
+/// One person's turn to use a source.
+struct Turn<'a> { busy: &'a Mutex<HashSet<(String, Uuid)>>, person: (String, Uuid), _slot: SemaphorePermit<'a> }
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) { held(self.busy).remove(&self.person); }
+}
+
+async fn bounded<T>(limit: Duration, operation: impl Future<Output = Result<T, Fault>>) -> Result<T, Fault> {
+    tokio::time::timeout(limit, operation).await.unwrap_or(Err(FAILED))
+        .map_err(|fault| if fault.1 == UNREADABLE.1 || fault.1 == SLOW.1 { FAILED } else { fault })
 }
 
 fn held<T>(map: &Mutex<T>) -> MutexGuard<'_, T> { map.lock().unwrap_or_else(|error| error.into_inner()) }
@@ -186,7 +216,8 @@ impl Sources {
             eprintln!("Direct contact imports are disabled: {error}");
             Default::default()
         });
-        Self { destinations, clients, flows: Mutex::default(), connections: Mutex::default(), work: Semaphore::new(8) }
+        Self { destinations, clients, flows: Mutex::default(), connections: Mutex::default(), work: Semaphore::new(WORK),
+            busy: Mutex::default() }
     }
 
     fn configured() -> anyhow::Result<(Vec<Destination>, Clients)> {
@@ -213,7 +244,7 @@ impl Sources {
                 .connect_timeout(Duration::from_secs(4)).timeout(Duration::from_secs(8)).user_agent("FuzzyPeanut-Contacts");
             builder = match entry.address {
                 Some(address) => {
-                    anyhow::ensure!(!address.is_unspecified() && !address.is_multicast(), "a destination address is not valid");
+                    anyhow::ensure!(pinnable(address), "a destination address is not valid");
                     let port = origin.port_or_known_default().unwrap_or(443);
                     builder.resolve(origin.domain().unwrap_or_default(), (address, port).into())
                 }
@@ -240,6 +271,13 @@ impl Sources {
             Provider::Microsoft => self.clients.microsoft.as_ref().filter(|_| self.admitted(&[MICROSOFT_LOGIN, GRAPH])),
             Provider::Carddav => None,
         }
+    }
+
+    fn turn(&self, who: &Claims) -> Result<Turn<'_>, Fault> {
+        let slot = self.work.try_acquire().map_err(|_| LIMITED)?;
+        let person = (who.organization_id.clone(), who.sub);
+        if !held(&self.busy).insert(person.clone()) { return Err(LIMITED); }
+        Ok(Turn { busy: &self.busy, person, _slot: slot })
     }
 
     fn purge(&self) {
@@ -310,8 +348,8 @@ impl Sources {
             }
             let location = reply.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_owned);
             let mut bytes = Vec::new();
-            while let Some(chunk) = reply.chunk().await.map_err(|_| FAILED)? {
-                if bytes.len() + chunk.len() > xml::REPLY_LIMIT { return Err(FAILED); }
+            while let Some(chunk) = reply.chunk().await.map_err(|error| if error.is_timeout() { SLOW } else { FAILED })? {
+                if bytes.len() + chunk.len() > xml::REPLY_LIMIT { return Err(UNREADABLE); }
                 bytes.extend_from_slice(&chunk);
             }
             return Ok(Reply { status, location, body: bytes });
@@ -439,7 +477,7 @@ impl Sources {
             let reply = self.send(&method, &url, Some(secret), &[("depth", depth)], Body::Xml(body)).await?;
             match reply.status {
                 StatusCode::MULTI_STATUS => {
-                    let root = xml::parse_reply(&reply.body).ok().flatten().filter(|root| root.is(DAV_NS, "multistatus")).ok_or(FAILED)?;
+                    let root = xml::parse_reply(&reply.body).ok().flatten().filter(|root| root.is(DAV_NS, "multistatus")).ok_or(UNREADABLE)?;
                     return Ok((url, root));
                 }
                 StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT =>
@@ -458,7 +496,7 @@ impl Sources {
         let found = if start.path() == "/" {
             let known = start.join("/.well-known/carddav").map_err(|_| INVALID)?;
             match self.dav("PROPFIND", &known, secret, "0", FIND).await {
-                Err(error) if error.1 == FAILED.1 => self.dav("PROPFIND", start, secret, "0", FIND).await?,
+                Err(error) if error.1 == FAILED.1 || error.1 == UNREADABLE.1 => self.dav("PROPFIND", start, secret, "0", FIND).await?,
                 other => other?,
             }
         } else { self.dav("PROPFIND", start, secret, "0", FIND).await? };
@@ -496,8 +534,11 @@ impl Sources {
     }
 
     async fn dav_page(&self, secret: &Secret, book: &Url, cards: &[String]) -> Result<Vec<Item>, Fault> {
+        // Only what the import maps. A server may still send whole cards, with photographs.
+        let wanted: String = ["VERSION", "UID", "FN", "N", "ORG", "TITLE", "NOTE", "EMAIL", "TEL", "ADR", "CATEGORIES", "X-FP-LABELS"]
+            .iter().map(|name| format!("<C:prop name=\"{name}\"/>")).collect();
         let hrefs: String = cards.iter().map(|path| format!("<href>{}</href>", xml::escape(path))).collect();
-        let body = format!("<C:addressbook-multiget xmlns=\"DAV:\" xmlns:C=\"{CARD_NS}\"><prop><C:address-data/></prop>{hrefs}</C:addressbook-multiget>");
+        let body = format!("<C:addressbook-multiget xmlns=\"DAV:\" xmlns:C=\"{CARD_NS}\"><prop><C:address-data>{wanted}</C:address-data></prop>{hrefs}</C:addressbook-multiget>");
         let (base, root) = self.dav("REPORT", book, secret, "1", &body).await?;
         let mut found = HashMap::new();
         for response in root.all(DAV_NS, "response") {
@@ -506,18 +547,17 @@ impl Sources {
         }
         // A card that disappeared or cannot be read is reported, not silently left out.
         Ok(cards.iter().map(|path| {
-            let label = path.rsplit('/').next().unwrap_or_default();
             let parsed = found.get(path).and_then(|text| exchange::parse_vcard_import(text).ok()).filter(|cards| cards.len() == 1)
                 .and_then(|mut cards| cards.pop());
             match parsed {
                 Some((fields, uid)) => Item { source: uid.unwrap_or_else(|| path.clone()), fields: Ok(fields) },
-                None => Item { source: path.clone(), fields: Err(display(label)) },
+                None => Item { source: path.clone(), fields: Err(card_label(path)) },
             }
         }).collect())
     }
 
     async fn page(&self, connection: &Connection, folder: &Folder, page: usize) -> Result<(Vec<Item>, bool), Fault> {
-        let mut all = connection.steps.lock().await;
+        let mut all = connection.steps.try_lock().map_err(|_| LIMITED)?;
         if !all.contains_key(&folder.id) {
             let first = match connection.provider {
                 Provider::Google => vec![Step::Google(None)],
@@ -528,6 +568,25 @@ impl Sources {
         }
         let steps = all.get_mut(&folder.id).ok_or(UNAVAILABLE)?;
         if steps.is_empty() && page == 0 { return Ok((Vec::new(), false)); }
+        loop {
+            // A page that is too large or slow is cut in half for good, so trying again continues from there. A single
+            // card that cannot be read is listed as left out and does not block the cards after it.
+            let Some(Step::Cards(cards)) = steps.get(page) else { break };
+            let book = Url::parse(&folder.id).map_err(|_| UNAVAILABLE)?;
+            match self.dav_page(&connection.secret, &book, cards).await {
+                Ok(items) => return Ok((items, page + 1 < steps.len())),
+                Err(fault) if cards.len() > 1 && (fault.1 == UNREADABLE.1 || fault.1 == SLOW.1) => {
+                    let mut first = cards.clone();
+                    let rest = first.split_off(first.len() / 2);
+                    steps.splice(page..=page, [Step::Cards(first), Step::Cards(rest)]);
+                }
+                Err(fault) if fault.1 == UNREADABLE.1 => {
+                    let items = cards.iter().map(|path| Item { source: path.clone(), fields: Err(card_label(path)) }).collect();
+                    return Ok((items, page + 1 < steps.len()));
+                }
+                Err(fault) => return Err(fault),
+            }
+        }
         let (items, next) = match steps.get(page).cloned().ok_or(INVALID)? {
             Step::Google(token) => self.google_page(&connection.secret, token.as_deref()).await?,
             Step::Graph(url) => {
@@ -535,10 +594,7 @@ impl Sources {
                 let next = continuation(found.next.as_deref())?.map(Step::Graph);
                 (found.value.iter().map(graph_item).collect::<Result<_, _>>()?, next)
             }
-            Step::Cards(cards) => {
-                let book = Url::parse(&folder.id).map_err(|_| UNAVAILABLE)?;
-                (self.dav_page(&connection.secret, &book, &cards).await?, None)
-            }
+            Step::Cards(_) => return Err(UNAVAILABLE),
         };
         if let Some(next) = next {
             if page + 1 >= PAGES { return Err(FAILED); }
@@ -556,6 +612,8 @@ struct Item { source: String, fields: Result<Fields, String> }
 
 #[derive(Deserialize)]
 struct GraphPage<T> { value: Vec<T>, #[serde(rename = "@odata.nextLink")] next: Option<String> }
+
+fn card_label(path: &str) -> String { display(path.rsplit('/').next().unwrap_or_default()) }
 
 fn random() -> Result<String, Fault> {
     let mut bytes = [0; 32];
@@ -750,21 +808,25 @@ pub(crate) enum Request {
     Close { connection: Uuid },
 }
 
-async fn journal(app: &App, who: &Claims, provider: Provider, destination: &str, operation: &str, result: Result<usize, Fault>)
-    -> Result<(), Fault>
-{
-    let (outcome, contacts) = match result {
-        Ok(count) => ("success", count),
-        Err(fault) if fault.1 == REFUSED.1 => ("refused", 0),
-        Err(fault) if fault.1 == LIMITED.1 => ("limited", 0),
-        Err(fault) if fault.1 == DESTINATION.1 || fault.1 == DISABLED.1 => ("denied", 0),
-        Err(fault) if fault.1 == EXPIRED.1 => ("expired", 0),
-        Err(_) => ("failed", 0),
+/// Record a use before it happens. A record without an outcome was interrupted, for example by a closed browser.
+async fn journal(app: &App, who: &Claims, provider: Provider, destination: &str, operation: &str) -> Result<Uuid, Fault> {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO contact_source_access (organization,actor,id,provider,destination,operation) VALUES ($1,$2,$3,$4,$5,$6)")
+        .bind(&who.organization_id).bind(who.sub).bind(id).bind(provider.name()).bind(destination).bind(operation)
+        .execute(&app.db).await?;
+    Ok(id)
+}
+
+async fn outcome<T>(app: &App, who: &Claims, id: Uuid, result: &Result<T, Fault>, contacts: usize) -> Result<(), Fault> {
+    let outcome = match result {
+        Ok(_) => "success",
+        Err(fault) if fault.1 == REFUSED.1 => "refused",
+        Err(fault) if fault.1 == LIMITED.1 => "limited",
+        Err(fault) if fault.1 == DESTINATION.1 || fault.1 == DISABLED.1 => "denied",
+        Err(_) => "failed",
     };
-    sqlx::query("INSERT INTO contact_source_access (organization,actor,id,provider,destination,operation,outcome,contacts)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-        .bind(&who.organization_id).bind(who.sub).bind(Uuid::new_v4()).bind(provider.name()).bind(destination)
-        .bind(operation).bind(outcome).bind(contacts as i32).execute(&app.db).await?;
+    sqlx::query("INSERT INTO contact_source_outcome (organization,actor,access_id,outcome,contacts) VALUES ($1,$2,$3,$4,$5)")
+        .bind(&who.organization_id).bind(who.sub).bind(id).bind(outcome).bind(contacts as i32).execute(&app.db).await?;
     Ok(())
 }
 
@@ -786,19 +848,21 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body
     let who = actor(&app, &headers).await?;
     let Json(request) = body.map_err(|_| INVALID)?;
     let sources = &app.sources;
-    let _slot = sources.work.try_acquire().map_err(|_| LIMITED)?;
     match request {
         Request::Begin { provider } => Ok(Json(json!({"authorizationUrl": sources.begin(&who, provider)?.as_str()}))),
         Request::Complete { state, code } => {
             if code.is_empty() || code.len() > 8192 || code.chars().any(char::is_control) { return Err(INVALID); }
+            let _turn = sources.turn(&who)?;
             let flow = sources.take_flow(&who, &state)?;
-            let result = sources.exchange(&flow, &code).await;
-            journal(&app, &who, flow.provider, &origin(flow.provider, ""), "connect", result.as_ref().map(|_| 0).map_err(|f| *f)).await?;
+            let entry = journal(&app, &who, flow.provider, &origin(flow.provider, ""), "connect").await?;
+            let result = bounded(DEADLINE, sources.exchange(&flow, &code)).await;
+            outcome(&app, &who, entry, &result, 0).await?;
             connected(sources, result?)
         }
         Request::Refuse { state } => {
             let flow = sources.take_flow(&who, &state)?;
-            journal(&app, &who, flow.provider, &origin(flow.provider, ""), "connect", Err(REFUSED)).await?;
+            let entry = journal(&app, &who, flow.provider, &origin(flow.provider, ""), "connect").await?;
+            outcome::<()>(&app, &who, entry, &Err(REFUSED), 0).await?;
             Ok(Json(json!({"refused": true})))
         }
         Request::Connect { url, username, password } => {
@@ -808,22 +872,25 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body
             let site = url.origin().ascii_serialization();
             let account = format!("{site} {username}");
             let secret = Secret::Password(username, password);
+            let _turn = sources.turn(&who)?;
+            let entry = journal(&app, &who, Provider::Carddav, &site, "connect").await?;
             let result = match sources.destination(&url) {
-                Ok(entry) if entry.carddav => sources.dav_books(&url, &secret).await,
+                Ok(admitted) if admitted.carddav => bounded(DEADLINE, sources.dav_books(&url, &secret)).await,
                 _ => Err(DESTINATION),
             };
-            journal(&app, &who, Provider::Carddav, &site, "connect", result.as_ref().map(|_| 0).map_err(|f| *f)).await?;
+            outcome(&app, &who, entry, &result, 0).await?;
             connected(sources, Connection { organization: who.organization_id.clone(), actor: who.sub, provider: Provider::Carddav,
                 account, secret, expires: Instant::now() + CREDENTIAL_LIFETIME, folders: result?, steps: Default::default() })
         }
         Request::Read { connection: id, folder, page } => {
             let connection = sources.connection(&who, id)?;
             let folder = connection.folders.iter().find(|known| known.id == folder).ok_or(INVALID)?;
-            let result = sources.page(&connection, folder, page).await;
-            let count = result.as_ref().map(|(items, _)| items.len()).map_err(|fault| *fault);
-            journal(&app, &who, connection.provider, &origin(connection.provider, &connection.account), "read", count).await?;
+            let _turn = sources.turn(&who)?;
+            let entry = journal(&app, &who, connection.provider, &origin(connection.provider, &connection.account), "read").await?;
+            let result = bounded(DEADLINE, sources.page(&connection, folder, page)).await;
+            outcome(&app, &who, entry, &result, result.as_ref().map_or(0, |(items, _)| items.len())).await?;
             // An expired or revoked credential is dropped at once.
-            if matches!(count, Err(fault) if fault.1 == REFUSED.1) { held(&sources.connections).remove(&id); }
+            if matches!(&result, Err(fault) if fault.1 == REFUSED.1) { held(&sources.connections).remove(&id); }
             let (items, next) = result?;
             // The same card in two books of one server is two source records. Google and Graph identifiers are per account.
             let account = if connection.provider == Provider::Carddav { format!("{} {}", connection.account, folder.id) }
@@ -840,7 +907,8 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body
         Request::Close { connection: id } => {
             let connection = sources.connection(&who, id)?;
             held(&sources.connections).remove(&id);
-            journal(&app, &who, connection.provider, &origin(connection.provider, &connection.account), "close", Ok(0)).await?;
+            let entry = journal(&app, &who, connection.provider, &origin(connection.provider, &connection.account), "close").await?;
+            outcome(&app, &who, entry, &Ok(()), 0).await?;
             Ok(Json(json!({"closed": true})))
         }
     }
@@ -860,6 +928,22 @@ mod tests {
         for value in ["8.8.8.8", "2606:4700:4700::1111", "::ffff:8.8.8.8", "2001:4860:4860::8888"] {
             assert!(public(value.parse().unwrap()), "{value}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_operation_ends_at_its_deadline() {
+        let result: Result<(), Fault> = bounded(Duration::from_millis(10), std::future::pending()).await;
+        assert!(matches!(result, Err(fault) if fault.1 == FAILED.1));
+        let result: Result<(), Fault> = bounded(DEADLINE, async { Err(UNREADABLE) }).await;
+        assert!(matches!(result, Err(fault) if fault.1 == FAILED.1));
+    }
+
+    #[test]
+    fn an_operator_cannot_pin_this_host_or_its_link() {
+        for value in ["127.0.0.1", "0.0.0.0", "169.254.169.254", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "ff02::1", "::ffff:127.0.0.1"] {
+            assert!(!pinnable(value.parse().unwrap()), "{value}");
+        }
+        for value in ["10.0.0.5", "192.168.1.20", "fd12::1", "8.8.8.8"] { assert!(pinnable(value.parse().unwrap()), "{value}"); }
     }
 
     #[test]

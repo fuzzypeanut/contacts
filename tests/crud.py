@@ -111,7 +111,7 @@ def token(org, who, **extra):
         signed = run("openssl","pkeyutl","-sign","-rawin","-inkey","issuer.pem","-in",message.name)
     return payload + "." + encoded(signed)
 
-def request(method="GET", id=None, fields=None, revision=None, key=None, org="org-first", who=actor, expected=200, params=None, path="contacts", bearer=None, started=None):
+def request(method="GET", id=None, fields=None, revision=None, key=None, org="org-first", who=actor, expected=200, params=None, path="contacts", bearer=None, started=None, timeout=5):
     tls = ssl.create_default_context(cafile=root/"ca.crt")
     tls.load_cert_chain(root/"tls.crt",root/"tls.key")
     headers = {"Authorization":"Bearer "+(bearer or token(org, who)),"Content-Type":"application/json"}
@@ -126,7 +126,7 @@ def request(method="GET", id=None, fields=None, revision=None, key=None, org="or
         started.append(time.monotonic())
     try:
         answer = urlopen(Request(target, method=method, headers=headers,
-                                 data=json.dumps(fields).encode() if fields else None), context=tls, timeout=5)
+                                 data=json.dumps(fields).encode() if fields else None), context=tls, timeout=timeout)
     except HTTPError as error:
         answer = error
     with answer:
@@ -1414,7 +1414,8 @@ def direct_import():
     write("source-mode", "")
     linked = source(**DAV_LOGIN)
     people = "https://dav.source.test/dav/books/people/"
-    assert linked["folders"] == [{"id":people,"name":"People & friends"}, {"id":"https://dav.source.test/dav/books/empty/","name":"Empty"}]
+    assert linked["folders"] == [{"id":people,"name":"People & friends"}, {"id":"https://dav.source.test/dav/books/empty/","name":"Empty"},
+        {"id":"https://dav.source.test/dav/books/photos/","name":"Photos"}]
     read = dict(operation="read", connection=linked["connection"], page=0)
     assert source(**read, folder="https://dav.source.test/dav/books/empty/") == {"contacts":[], "skipped":[], "next":False}
     page = source(**read, folder=people)
@@ -1428,6 +1429,38 @@ def direct_import():
     write("source-mode", "")
     assert {row["name"]:row["sourceChanged"] for row in preview["rows"]} == {"Dav One":False, "Dav Changed":True}
     assert "Dav Two edited here" in names()
+    # Whole cards with photographs: the page is cut until it can be read, and only the card that is too large is left out.
+    received, skipped, page_number, more = [], [], 0, True
+    while more:
+        page = source(**{**read, "page":page_number}, folder="https://dav.source.test/dav/books/photos/")
+        received += [c["name"] for c in page["contacts"]]
+        skipped += page["skipped"]
+        page_number, more = page_number + 1, page["next"]
+    assert received == [f"Photo {i:02}" for i in range(40) if i != 7] and skipped == ["07.vcf"], (received, skipped)
+    assert page_number > 2
+
+    # One person's slow source leaves the service usable, for that person too.
+    from concurrent.futures import ThreadPoolExecutor
+    write("source-mode", "slow")
+    with ThreadPoolExecutor(1) as pool:
+        slow = pool.submit(source, **read, folder=people)
+        time.sleep(1)
+        source(429, "IMPORT_SOURCE_LIMITED", **read, folder=people)
+        for person in (actor, other):
+            source(who=person, operation="begin", provider="google")
+        write("source-mode", "")
+        theirs = source(who=other, **DAV_LOGIN)["connection"]
+        assert source(who=other, operation="close", connection=theirs) == {"closed":True}
+        assert len(slow.result()["contacts"]) == 2
+    # A client that goes away still leaves a record of the use, without an outcome (checked in tests/run.sh).
+    write("source-mode", "slow")
+    try:
+        request("POST", path="import-source", fields={**read, "folder":people}, timeout=1)
+        raise AssertionError("the slow source answered")
+    except TimeoutError:
+        pass
+    write("source-mode", "")
+    time.sleep(1)
     direct = source(**{**DAV_LOGIN, "url":people})
     assert [f["id"] for f in direct["folders"]] == [people]
     assert source(operation="close", connection=direct["connection"]) == {"closed":True}

@@ -121,18 +121,28 @@ fixture direct_import || logs
 docker restart "$project-contacts" >/dev/null
 fixture direct_import_restart || logs
 compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"
-    if psql -X -v ON_ERROR_STOP=1 -d fp_contacts -c "DELETE FROM contact_source_access" >/dev/null 2>&1; then exit 1; fi
+    for table in contact_source_outcome contact_source_access; do
+        if psql -X -v ON_ERROR_STOP=1 -d fp_contacts -c "DELETE FROM $table" >/dev/null 2>&1; then exit 1; fi
+    done
     psql -X -Atq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL' | grep -qx t
-SELECT bool_and(actor='bffffa2f-48e8-4113-9d7c-d0c24c34b64e' AND organization='org-first' AND destination ~ '^https://[a-z0-9.:]+$')
+SELECT bool_and(a.actor IN ('bffffa2f-48e8-4113-9d7c-d0c24c34b64e','46de3c9a-04d8-41ce-a54e-dde67e4dcbac') AND a.organization='org-first' AND destination ~ '^https://[a-z0-9.:]+$')
     AND count(DISTINCT provider)=3 AND count(DISTINCT operation)=3
-    AND array_agg(DISTINCT outcome ORDER BY outcome)=ARRAY['denied','failed','limited','refused','success']
-FROM contact_source_access;
+    AND array_agg(DISTINCT outcome ORDER BY outcome) FILTER (WHERE outcome IS NOT NULL)=ARRAY['denied','failed','limited','refused','success']
+    AND count(*) FILTER (WHERE outcome IS NULL)=1
+FROM contact_source_access a LEFT JOIN contact_source_outcome o ON (o.organization,o.actor,o.access_id)=(a.organization,a.actor,a.id);
 SQL
-# No credential reaches the database or a log.
-if { docker logs "$project-contacts" 2>&1; compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
-    pg_dump --data-only fp_contacts'; } | grep -E 'fixture-secret|granted\.'; then
+# No credential reaches the database or a log. Collect both first, so a failed command cannot look like a clean search.
+evidence=$(mktemp -d "${TMPDIR:-/tmp}/fp-contacts-evidence.XXXXXXXX")
+docker logs "$project-contacts" >"$evidence/contacts.log" 2>&1
+compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
+    pg_dump --data-only --inserts fp_contacts' >"$evidence/contacts.sql"
+grep -q 'INSERT INTO public.contact_source_access .*https://people.googleapis.com' "$evidence/contacts.sql"
+grep -q 'INSERT INTO public.contact_source_outcome ' "$evidence/contacts.sql"
+grep -q 'INSERT INTO public.contact .*Google One' "$evidence/contacts.sql"
+if grep -E 'fixture-secret|granted\.' "$evidence/contacts.log" "$evidence/contacts.sql"; then
     echo 'FAIL a source credential was stored or logged'; exit 1
 fi
+rm -r -- "$evidence"
 echo 'PASS source access is journaled by person, destination and outcome, without credentials'
 fixture merge
 fixture suggestions

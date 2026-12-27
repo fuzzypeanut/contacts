@@ -582,7 +582,7 @@
             "description": "IMPORT_SOURCE_EXPIRED or IMPORT_SOURCE_REFUSED: connect again."
           },
           "429": {
-            "description": "IMPORT_SOURCE_LIMITED: the same page can be read again later."
+            "description": "IMPORT_SOURCE_LIMITED: the source or the service is busy, or this person already has an operation running. The same request can be sent again later."
           },
           "502": {
             "description": "IMPORT_SOURCE_FAILED: the same page can be read again."
@@ -693,7 +693,7 @@
                       "folder",
                       "page"
                     ],
-                    "description": "Read up to 50 contacts. Pages are read in order and any page already reached can be read again.",
+                    "description": "Read up to 50 contacts, fewer if a CardDAV reply is too large. Pages are read in order and any page already reached can be read again.",
                     "properties": {
                       "operation": {
                         "const": "read"

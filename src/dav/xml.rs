@@ -9,14 +9,15 @@ pub(crate) const DAV_NS: &str = "DAV:";
 pub(crate) const CARD_NS: &str = "urn:ietf:params:xml:ns:carddav";
 pub(crate) const BODY_LIMIT: usize = 256 * 1024;
 const DEPTH: usize = 15;
-struct Limits { body: usize, elements: usize, text: usize, hrefs: usize }
-const REQUEST: Limits = Limits { body: BODY_LIMIT, elements: 4000, text: 1024, hrefs: 1000 };
+struct Limits { body: usize, elements: usize, text: usize, hrefs: usize, namespaces: usize }
+const REQUEST: Limits = Limits { body: BODY_LIMIT, elements: 4000, text: 1024, hrefs: 1000, namespaces: 32 };
 /// Replies of an approved remote address book hold whole cards and up to one listing of a large book.
 pub(crate) const REPLY_LIMIT: usize = 4 * 1024 * 1024;
-const REPLY: Limits = Limits { body: REPLY_LIMIT, elements: 80_000, text: 256 * 1024, hrefs: 12_000 };
+const REPLY: Limits = Limits { body: REPLY_LIMIT, elements: 80_000, text: 256 * 1024, hrefs: 12_000,
+    // Some servers declare their namespaces again on every response or property.
+    namespaces: 80_000 };
 const ATTRIBUTES: usize = 8;
 const ATTRIBUTE_BYTES: usize = 256;
-const NAMESPACES: usize = 32;
 
 /// One element of a request body: namespace, local name, unqualified attributes, children and text.
 #[derive(Debug, Default)]
@@ -136,7 +137,7 @@ fn parse_within(bytes: &[u8], limits: &Limits) -> Result<Option<Element>, XmlErr
                     }
                     if attribute.key.as_namespace_binding().is_some() {
                         namespaces += 1;
-                        if namespaces > NAMESPACES {
+                        if namespaces > limits.namespaces {
                             return Err(Invalid);
                         }
                         continue;
@@ -306,6 +307,16 @@ mod tests {
         fn eq(&self, other: &Self) -> bool {
             self.ns == other.ns && self.name == other.name
         }
+    }
+
+    #[test]
+    fn xml_reply_may_declare_namespaces_on_every_response() {
+        let one = "<response xmlns=\"DAV:\"><propstat><prop xmlns:C=\"urn:ietf:params:xml:ns:carddav\"><C:address-data/></prop></propstat></response>";
+        let many = format!("<D:multistatus xmlns:D=\"DAV:\">{}</D:multistatus>", one.repeat(2000));
+        let tree = parse_reply(many.as_bytes()).unwrap().unwrap();
+        assert_eq!(tree.all(DAV_NS, "response").count(), 2000);
+        // A request keeps its small bound.
+        assert!(invalid(&format!("<D:multistatus xmlns:D=\"DAV:\">{}</D:multistatus>", one.repeat(20))));
     }
 
     #[test]

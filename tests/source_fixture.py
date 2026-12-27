@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import ssl
+import time
 from urllib.parse import parse_qs, urlsplit
 from xml.sax.saxutils import escape
 
@@ -52,12 +53,15 @@ CARDS = {
     "/dav/books/people/two.vcf": "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:dav-two\r\nFN:Dav Two\r\nN:Two;Dav;;;\r\nEND:VCARD\r\n",
     "/dav/books/people/broken.vcf": "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:dav-broken\r\nEND:VCARD\r\n",
 }
+# A server that sends whole cards, whatever was asked: more than one reply can hold, and one card too large on its own.
+PHOTOS = {f"/dav/books/photos/{i:02}.vcf": f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:photo-{i}\r\nFN:Photo {i:02}\r\nPHOTO;ENCODING=b;TYPE=JPEG:"
+          + "A" * (300_000 if i == 7 else 150_000) + "\r\nEND:VCARD\r\n" for i in range(40)}
 
 
 def multistatus(*responses):
     return ("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\">"
-            + "".join(f"<d:response><d:href>{href}</d:href>" + (f"<d:propstat><d:prop>{prop}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
-                      if prop is not None else "<d:status>HTTP/1.1 404 Not Found</d:status>") + "</d:response>" for href, prop in responses)
+            + "".join(f"<response xmlns=\"DAV:\" xmlns:d=\"DAV:\"><d:href>{href}</d:href>" + (f"<d:propstat><d:prop>{prop}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
+                      if prop is not None else "<d:status>HTTP/1.1 404 Not Found</d:status>") + "</response>" for href, prop in responses)
             + "</d:multistatus>")
 
 
@@ -85,6 +89,8 @@ class Source(BaseHTTPRequestHandler):
         mode = (ROOT / "source-mode").read_text()
         with (ROOT / "source-log").open("a") as log:
             log.write(json.dumps([host, self.command, url.path]) + "\n")
+        if mode == "slow":
+            time.sleep(3)
         query = {key: value[0] for key, value in parse_qs(url.query).items()}
         if self.command == "POST" and (host, url.path) in (("oauth2.googleapis.com", "/token"),
                 ("login.microsoftonline.com", "/fixture-tenant/oauth2/v2.0/token")):
@@ -156,7 +162,12 @@ class Source(BaseHTTPRequestHandler):
         if self.command == "PROPFIND" and path == "/dav/books/":
             assert self.headers["Depth"] == "1"
             return xml((path, "<d:resourcetype><d:collection/></d:resourcetype>"), ("/dav/books/people/", book.format("People &amp; friends")),
-                       ("/dav/books/empty/", book.format("Empty")))
+                       ("/dav/books/empty/", book.format("Empty")),
+                       ("/dav/books/photos/", book.format("Photos")))
+        if self.command == "PROPFIND" and path == "/dav/books/photos/":
+            return xml((path, book.format("Photos")), *((card, "<d:resourcetype/><d:getetag>\"1\"</d:getetag>") for card in PHOTOS))
+        if self.command == "REPORT" and path == "/dav/books/photos/":
+            return xml(*((card, f"<c:address-data>{escape(text)}</c:address-data>") for card, text in PHOTOS.items() if card in body))
         if self.command == "PROPFIND" and path == "/dav/books/empty/":
             return xml((path, book.format("Empty")))
         if self.command == "PROPFIND" and path == "/dav/books/people/":
@@ -164,6 +175,7 @@ class Source(BaseHTTPRequestHandler):
                                                                for card in [*CARDS, "/dav/books/people/gone.vcf"]]
             return xml((path, book.format("People &amp; friends")), *entries)
         if self.command == "REPORT" and path == "/dav/books/people/":
+            assert '<C:prop name="EMAIL"/>' in body and "PHOTO" not in body
             assert "addressbook-multiget" in body and "/dav/books/people/gone.vcf" in body
             changed = (lambda text: text.replace("Dav Two", "Dav Changed")) if mode == "changed" else (lambda text: text)
             return xml(*((card, f"<c:address-data>{escape(changed(text), {chr(13): '&#13;'})}</c:address-data>") for card, text in CARDS.items()),
