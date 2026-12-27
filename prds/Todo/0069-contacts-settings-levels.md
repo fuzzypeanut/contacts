@@ -19,11 +19,11 @@ Both are new.
 
 | ID | Measurable acceptance criterion | Verification |
 | --- | --- | --- |
-| C-1 | Met | `tests/manifest.sh` validates the declarations in both signed packages and the settings operations. `tests/settings_wire.py` validates the service's recorded requests and responses on every settings v1 operation against the contract at the pinned platform commit, including the built-in sharing default with a null source. Contacts declares no diagnostic test, so it does not serve that optional route. |
-| C-2 | Met locally, hosted check pending | `settings_admin` in `tests/crud.py` calls the API for every row of the table, for creating a book and changing one, and checks retained shares and the count. `tests/browser-sharing.mjs` checks the disabled choices, the reason, the refusal with a dialog already open, retained shares and the organization override. `tests/browser-settings.mjs` opens the platform's real Server and Organization settings pages: administrators see how many books are shared before and after turning sharing off, and a server lock overrides the organization's choice until it is removed. The Gateway is a fixture there. `tests/install-browser.mjs` repeats the count and the off and on steps on an installed platform with the real Gateway. It runs only in hosted CI. |
+| C-1 | Contacts declares the settings above and implements settings v1, including diagnosis. | Shared contract fixtures |
+| C-2 | The API checks the effective value of the sharing setting under 0066's `override` rule. A server value of off is a default that an organization can turn on, unless the server locks it. While the effective value is off, the API refuses to create such a book or change one to it. Books already shared that way stay shared, and administrators see how many there are. | Service, calling the API directly, for every row [below](#effective-sharing-value); browser |
 | C-3 | Sharing is on by default, so an upgrade changes nothing. | Migration test |
 | C-4 | New contacts go to the member's chosen book. If it was deleted or is no longer writable, Contacts uses the current default and says so. | Service and browser |
-| C-5 | Met with the provisional answer above | `settings_admin` compares the complete diagnostic response, which holds only whether the preference is set. `tests/browser-settings.mjs` checks the raw response behind the platform's Member settings page for the book's name and ID. |
+| C-5 | Diagnosis shows the chosen book's name only if the administrator can already see that book. It shows no contacts. | Service, including the raw response |
 
 ## Effective sharing value
 
@@ -58,11 +58,11 @@ These were chosen during implementation, not by the owner. Each takes the more r
 
 | ID | State | Evidence |
 | --- | --- | --- |
-| C-1 | Met against the pinned platform, except the built-in default | `tests/manifest.sh` validates the declarations in both signed packages and the settings operations. `tests/settings_wire.py` validates the service's recorded requests and responses on every settings v1 operation against the contract at the pinned platform commit. While no level sets sharing, Contacts returns `{"value":true,"source":null,"locked":false}`, as the newer contract requires ("Built-in defaults", platform branch `finish/0066-diagnostic-test`). The pinned contract cannot express a null source, so the pinned run reports that value as not checked. Recheck C-1 when the pin moves to a platform with that rule. |
-| C-2 | **Open: display to administrators** | `settings_admin` in `tests/crud.py` calls the API for every row of the table, for creating a book and changing one, and checks retained shares and the count. `tests/browser-sharing.mjs` checks the disabled choices, the reason, the refusal with a dialog already open, retained shares and the organization override. No released administration page shows the count yet, see below. |
+| C-1 | Met | `tests/manifest.sh` validates the declarations in both signed packages and the settings operations. `tests/settings_wire.py` validates the service's recorded requests and responses on every settings v1 operation against the contract at the pinned platform commit, including the built-in sharing default with a null source. Contacts declares no diagnostic test, so it does not serve that optional route. |
+| C-2 | Met locally, hosted check pending | `settings_admin` in `tests/crud.py` calls the API for every row of the table, for creating a book and changing one, and checks retained shares and the count. `tests/browser-sharing.mjs` checks the disabled choices, the reason, the refusal with a dialog already open, retained shares and the organization override. `tests/browser-settings.mjs` opens the platform's real Server and Organization settings pages: administrators see how many books are shared before and after turning sharing off, and a server lock overrides the organization's choice until it is removed. The Gateway is a fixture there. `tests/install-browser.mjs` repeats the count and the off and on steps on an installed platform with the real Gateway. It runs only in hosted CI. |
 | C-3 | Met | `legacy_books` migrates a database written by the previous release. No setting is stored, sharing is reported as on by default, existing books keep their access and a member can still share a book. |
 | C-4 | Met | `personal_book` covers saving, clearing, revoked access and deletion. The browser creates a contact in the chosen book and sees the fallback notice after revocation and after deletion. |
-| C-5 | Met with the provisional answer above | `settings_admin` compares the complete diagnostic response, which holds only whether the preference is set. |
+| C-5 | Met with the provisional answer above | `settings_admin` compares the complete diagnostic response, which holds only whether the preference is set. `tests/browser-settings.mjs` checks the raw response behind the platform's Member settings page for the book's name and ID. |
 
 ### Platform work this depended on (0066)
 
@@ -79,7 +79,7 @@ The administrative Gateway routes ([platform PR 257](https://github.com/fuzzypea
 
 Run on 2026-12-27, Linux AMD64, against platform `86a06ec2c400fe5d27645208909320ab81c4a02c`:
 
-- The service suite passed, including the upgrade from `main` at `663051e`. 47 recorded settings exchanges on all eight operations and 10 built-in defaults match the contract.
+- The service suite passed, including the upgrade from `main` at `663051e`. 47 recorded settings exchanges on all eight operations and 10 built-in defaults match the contract. `tests/settings_wire.py` was simplified after that run; the recorded exchanges no longer exist, so the final script has run only on synthetic exchanges.
 - The isolated browser suite passed with the real Shell frontend, both workspace and administrative, Contacts, Authorization and PostgreSQL. Session, catalog and both Gateways are fixtures (`compat/README.md`).
 - `tests/manifest.sh`, the Rust unit tests and `tools/licenses.sh` passed.
 

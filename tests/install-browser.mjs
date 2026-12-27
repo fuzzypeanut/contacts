@@ -7,7 +7,9 @@
 //   2. in the Administrative Shell, Contacts is disabled and uninstalled with its data retained;
 //   3. the release's local directory source is added, trusted by its index key fingerprint;
 //   4. the publisher key is trusted for the org.fuzzypeanut namespace, by its fingerprint;
-//   5. Contacts is installed from that source with one confirmation, allowing members to use it.
+//   5. Contacts is installed from that source with one confirmation, allowing members to use it;
+//   6. the Server settings page shows how many address books are shared with the organization, and turns that
+//      sharing off and on again through the administrative Gateway (PRD 0069 C-2).
 // Then, in the workspace Shell: the Contacts route answers through the Gateway, the retained contact is there, a new
 // one is stored, and the signed module mounts and lists the contact.
 import assert from 'node:assert/strict'
