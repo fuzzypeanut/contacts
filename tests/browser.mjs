@@ -156,8 +156,14 @@ try {
   await page.getByRole('heading',{name:'No matching contacts.'}).waitFor()
   await search.fill('fixture-work@example.invalid')
   await page.getByRole('button',{name:'Contacts Browser Fixture',exact:true}).waitFor()
+  // The list refreshes after a short delay and clears any selection, so wait for it before going on.
+  const refreshed = page.waitForResponse(response => {
+    const {pathname, searchParams} = new URL(response.url())
+    return pathname.endsWith('/contacts') && searchParams.get('q') === '' && searchParams.get('sort') === 'recent'
+  })
   await page.getByLabel('Sort by').selectOption('recent')
   await search.fill('')
+  assert.equal((await refreshed).status(),200)
   await page.getByRole('button',{name:'Contacts Browser Fixture',exact:true}).click()
   await page.getByText('+1 555 0102',{exact:true}).waitFor()
   assert.equal(await page.locator('html').getAttribute('data-theme'),'dark')

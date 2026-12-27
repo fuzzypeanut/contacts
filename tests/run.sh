@@ -106,6 +106,10 @@ fixture bulk
 fixture exchange
 fixture personal_book
 fixture settings_admin
+docker run --rm --network bridge -v "$root/client/settings-wire.jsonl:/wire.jsonl:ro" -v "$PWD/tests:/tests:ro" \
+    -v "$platform/contracts:/contracts:ro" "$python" sh -ec '
+    pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /tests/manifest-requirements.lock >/dev/null
+    python -B /tests/settings_wire.py /contracts/settings/v1.openapi.json /wire.jsonl'
 compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"
     psql -X -Atq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL' | grep -qx t
 SELECT count(*)=2 AND bool_and(

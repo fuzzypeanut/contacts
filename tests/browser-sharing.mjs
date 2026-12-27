@@ -109,6 +109,103 @@ try {
   assert.equal(await recipient.page.getByRole('button', {name:'Edit contact', exact:true}).count(), 0)
   console.log('PASS viewer reads without write controls')
 
+  // A writable preferred book stays reachable while a view-only book is open.
+  const own = `Own fixture ${randomUUID().slice(0, 8)}`
+  await manage(recipient.page)
+  await recipient.page.getByRole('button', {name:'New address book'}).click()
+  await recipient.page.getByLabel('Book name').fill(own)
+  await recipient.page.getByRole('button', {name:'Save address book'}).click()
+  await recipient.page.getByText('Address book saved.').waitFor()
+  await manage(recipient.page)
+  await recipient.page.getByLabel('Address book for new contacts').selectOption({label:own})
+  await recipient.page.getByText('Address book preference saved.').waitFor()
+  await choose(recipient.page, book)
+  await recipient.page.getByText('View-only shared book').waitFor()
+  await recipient.page.getByRole('button', {name:'New contact', exact:true}).click()
+  await recipient.page.getByText('Adding to ' + own + '.').waitFor()
+  await manage(recipient.page)
+  await recipient.page.getByRole('button', {name:'Delete address book'}).click()
+  await recipient.page.getByRole('dialog', {name:'Delete address book'}).getByRole('button', {name:'Confirm deletion'}).click()
+  await recipient.page.getByText('Address book deleted.').waitFor()
+  await recipient.page.getByRole('button', {name:'New contact', exact:true}).click()
+  await recipient.page.getByText('Your preferred address book is unavailable. Using your personal address book.').waitFor()
+  assert.equal(await bookSelect(recipient.page).inputValue(), '')
+  await choose(recipient.page, book)
+  await recipient.page.getByText('View-only shared book').waitFor()
+  console.log('PASS new contacts reach a writable preferred book from a view-only book and fall back once it is deleted')
+
+  // Organization-wide sharing policy (PRD 0069 C-2). Only the isolated host stands in for the administrative Gateway.
+  if (fixture) {
+    const setting = 'org.fuzzypeanut.contacts.organization-sharing'
+    async function policy(level, layer) {
+      const path = `${origin}/api/v1/plugins/org.fuzzypeanut.contacts/settings/${level}`
+      const headers = {'X-FP-Organization':organization, 'X-Fixture-Administration':'1'}
+      const stored = await owner.context.request.get(path, {headers})
+      assert.equal(stored.status(), 200)
+      const saved = await owner.context.request.put(path, {headers,
+        data:{revision:(await stored.json()).revision, requestId:randomUUID(), values:{[setting]:layer}}})
+      assert.equal(saved.status(), 200)
+    }
+    const page = owner.page
+    await dialog.getByRole('button', {name:'Close'}).click()
+    const access = page.getByLabel('Who can access this book?')
+    const disabled = value => access.locator(`option[value=${value}]`).evaluate(option => option.disabled)
+    const save = page.getByRole('button', {name:'Save address book'})
+    const wide = `Organization fixture ${randomUUID().slice(0, 8)}`
+    await manage(page)
+    await page.getByRole('button', {name:'New address book'}).click()
+    await page.getByLabel('Book name').fill(wide)
+    assert.deepEqual([await disabled('view'), await disabled('edit')], [false, false])
+    await access.selectOption('view')
+    await save.click()
+    await page.getByText('Address book saved.').waitFor()
+
+    // The server turns sharing off while the dialog is open: the service refuses and the dialog explains why.
+    await manage(page)
+    await page.getByRole('button', {name:'New address book'}).click()
+    await page.getByLabel('Book name').fill('Refused fixture')
+    await access.selectOption('edit')
+    await policy('server', {value:false, locked:true})
+    await save.click()
+    await page.getByRole('dialog', {name:'New address book'})
+      .getByText('Sharing with the whole organization is turned off. Choose another access level.').waitFor()
+    await page.getByText('Organization-wide sharing is off in server settings. The server has locked this setting.').waitFor()
+    assert.deepEqual([await disabled('view'), await disabled('edit')], [true, true])
+    await page.keyboard.press('Escape')
+    assert.ok(!(await options(page)).some(text => text.includes('Refused fixture')))
+
+    // The existing organization-wide book stays shared and can be renamed, but not widened.
+    await page.getByRole('button', {name:'Book settings'}).click()
+    await access.waitFor()
+    assert.deepEqual([await access.inputValue(), await disabled('view'), await disabled('edit')], ['view', false, true])
+    await page.getByLabel('Book name').fill(wide + ' renamed')
+    await save.click()
+    await page.getByText('Address book saved.').waitFor()
+    const other = await signIn('unrelated')
+    assert.ok((await options(other.page)).some(text => text.includes(wide + ' renamed') && text.includes('view only')))
+    assert.deepEqual(other.failures, [])
+    await other.context.close()
+
+    // Without the lock, the organization can turn sharing on again.
+    await policy('server', {value:false})
+    await policy('organization', {value:true})
+    await manage(page)
+    await page.getByRole('button', {name:'Book settings'}).click()
+    await page.getByText('Organization-wide sharing is on in organization settings.').waitFor()
+    assert.equal(await disabled('edit'), false)
+    await page.keyboard.press('Escape')
+    await policy('organization', null)
+    await policy('server', null)
+    await page.getByRole('button', {name:'Delete address book'}).click()
+    await page.getByRole('dialog', {name:'Delete address book'}).getByRole('button', {name:'Confirm deletion'}).click()
+    await page.getByText('Address book deleted.').waitFor()
+    await choose(page, book)
+    await manage(page)
+    await page.getByRole('button', {name:'Share address book'}).click()
+    await dialog.getByRole('button', {name:'Change access'}).waitFor()
+    console.log('PASS sharing policy is explained, enforced with an open dialog and leaves existing books shared')
+  }
+
   // Unrelated and foreign accounts never see the book.
   for (const who of ['unrelated', 'foreign']) {
     const other = await signIn(who)

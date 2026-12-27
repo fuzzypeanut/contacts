@@ -139,7 +139,13 @@ def request(method="GET", id=None, fields=None, revision=None, key=None, org="or
         answer = error
     with answer:
         assert answer.status == expected, (method, answer.status, expected)
-        return json.load(answer)
+        body = json.load(answer)
+    # tests/settings_wire.py checks these exchanges against the platform's settings v1 contract. The optional
+    # projections requested by header are not part of the pinned contract.
+    if path.startswith("settings/") and expected in (200, 409) and not extra_headers:
+        with open(root/"settings-wire.jsonl","a") as wire:
+            wire.write(json.dumps(dict(method=method.lower(), path=path, status=expected, request=fields, response=body))+"\n")
+    return body
 
 def wait_for_contacts():
     for _ in range(30):
@@ -402,7 +408,10 @@ def settings_admin():
         layer = {"value":value,"locked":locked} if value is not None else None
         return {"requestId":str(uuid4()), "revision":revision, "values":{setting:layer}}
     def create(access, expected=201):
-        return request("POST", path="books", fields={"name":"Sharing fixture", "access":access}, expected=expected)
+        book = request("POST", path="books", fields={"name":"Sharing fixture", "access":access}, expected=expected)
+        if expected == 403:
+            assert book["code"] == "ORGANIZATION_SHARING_OFF", book
+        return book
     def effective():
         return request(path="settings/effective")["values"][setting]
     diagnose = "settings/diagnosis/" + editor
@@ -435,19 +444,29 @@ def settings_admin():
     admin(organization, change(True,locked=True), 400)
     assert admin(organization, change(True), headers=metadata) == {"revision":1,"values":{setting:{"value":True,"locked":False}}}
     assert effective() == {"value":True,"source":"organization","locked":False}
+    # The server value applies to every organization, the organization value only to its own.
+    assert request(path="settings/effective",org="org-second")["values"][setting] == \
+        {"value":False,"source":"server","locked":False}
     shared = create("edit")
     admin(server,change(False,1,True))
     assert admin(server,off)["revision"] == 1
     admin(organization,change(True,1),403)
     create("view",403)
     assert visible(other)[shared["id"]]["role"] == "edit"
-    admin(server,change(True,2))
+    # Unlocking applies the organization's stored value again.
+    admin(server,change(False,2))
+    assert effective() == {"value":True,"source":"organization","locked":False}
+    request("DELETE", create("view")["id"], revision=1, path="books")
+    admin(server,change(True,3))
     admin(organization,change(False,1))
     create("view",403)
-    admin(server,change(True,3,True))
+    admin(server,change(True,4,True))
     assert effective() == {"value":True,"source":"server","locked":True}
     last = create("view")
-    admin(server,change(None,4))
+    admin(server,change(True,5))
+    assert effective() == {"value":False,"source":"organization","locked":False}
+    create("view",403)
+    admin(server,change(None,6))
     create("view",403)
     secret = request("POST",path="books",who=editor,fields={"name":"Private choice","access":"private"},expected=201)
     def choose(book):
@@ -757,6 +776,12 @@ def legacy_books():
     preview = get(method="POST", path="import", params={"book":private, "format":"vcard"},
                   fields={"text":card("legacy-source", "Changed legacy source")})
     assert preview["knownSources"] == 1 and preview["rows"][0]["sourceChanged"] is None
+    # Sharing stays allowed after the upgrade: no setting is stored and a member can still share a book.
+    assert get(path="settings/effective")["values"] == {"org.fuzzypeanut.contacts.new-contact-book":None,
+                                                        "org.fuzzypeanut.contacts.organization-sharing":None}
+    shared = get(method="POST", path="books", fields={"name":"Shared after upgrade","access":"view"}, expected=201)
+    assert shared["access"] == "view"
+    get(method="DELETE", id=shared["id"], path="books", revision=1)
     fields = dict(name="Retained edit", email="", telephone="")
     get(method="POST", fields=fields, params={"book":readers}, who=other, expected=403)
     created = get(method="POST", fields=fields, params={"book":editors}, who=other, expected=201)

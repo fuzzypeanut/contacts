@@ -349,6 +349,7 @@
               }
             }
           },
+          "403": {"description": "Access denied, or ORGANIZATION_SHARING_OFF when the settings refuse a new organization-wide share"},
           "default": {
             "description": "Versioned platform error"
           }
@@ -400,6 +401,7 @@
               }
             }
           },
+          "403": {"description": "Access denied, or ORGANIZATION_SHARING_OFF when the settings refuse a new organization-wide share"},
           "default": {
             "description": "Versioned platform error"
           }

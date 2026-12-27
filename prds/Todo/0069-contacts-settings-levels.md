@@ -1,6 +1,6 @@
 # PRD 0069 — Contacts: settings levels
 
-Status: **Implementation in progress.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Contacts. The owner directed implementation of every non-Mail Todo PRD on 2026-12-26. This work treats that instruction as the exemption for 0069 from the PRD 0005 feature freeze.
+Status: **Implemented in this repository; C-2 is open until the platform shows the shared-book count.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Contacts. See [Status by requirement](#status-by-requirement).
 
 ## Current state
 
@@ -39,37 +39,53 @@ Both are new.
 
 Removing the lock makes the organization's stored value apply again.
 
+## Feature freeze
+
+PRD 0005 records that the owner "accepted `1.0.0-dev.19` as interim product delivery and froze further Contacts feature expansion for PRD 0005" ([PRD 0005](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0005-conformance-plugin.md)). On 2026-12-27 the owner asked for as many Todo PRDs as possible to be finished across the repositories. This work treats that as lifting the freeze for 0069. The owner did not name the freeze, so this reading is provisional.
+
+## Provisional answers
+
+These were chosen during implementation, not by the owner. Each takes the more restrictive reading and awaits the owner's decision.
+
+- **C-5, book name in diagnosis.** The preference is declared `private`, so diagnosis reports only whether it is set. It never shows the book's name, even to an administrator who can already see that book.
+- **C-2, what counts as organization-wide sharing.** Changing an organization-wide book from view to edit widens access, so it is refused while sharing is off. Renaming it, reducing access and named grants stay available.
+
 ## Out of scope
 
 - Turning off connected devices for an organization. It affects credentials that Identity owns and needs its own design.
 
-## Increment verification
+## Status by requirement
 
-| Criterion | Acceptance | Verification |
+| ID | State | Evidence |
 | --- | --- | --- |
-| C-1 declarations | Both packages declare the same organization-wide sharing override and personal book reference. Neither grants administration rights. | tests/manifest.sh validates both signed manifests using the pinned schema and compares the declared settings. |
-| C-4 personal book | Save a writable book, clear it, and fall back visibly if access changes. | tests/crud.py and tests/browser.mjs |
+| C-1 | Met | `tests/manifest.sh` validates the declarations in both signed packages and the settings operations. `tests/settings_wire.py` validates the service's recorded requests and responses on every settings v1 operation against the platform contract. |
+| C-2 | **Open: display to administrators** | `settings_admin` in `tests/crud.py` calls the API for every row of the table, for creating a book and changing one, and checks retained shares and the count. `tests/browser-sharing.mjs` checks the disabled choices, the reason, the refusal with a dialog already open, retained shares and the organization override. No released administration page shows the count yet, see below. |
+| C-3 | Met | `legacy_books` migrates a database written by the previous release. No setting is stored, existing books keep their access and a member can still share a book. |
+| C-4 | Met | `personal_book` covers saving, clearing, revoked access and deletion. The browser creates a contact in the chosen book and sees the fallback notice after revocation and after deletion. |
+| C-5 | Met with the provisional answer above | `settings_admin` compares the complete diagnostic response, which holds only whether the preference is set. |
 
-The first increment uses migration 0016. Land after the 0055 import migration 0015 to preserve migration order. The personal setting stores a book ID, including a stale selection until the owner clears or replaces it. The effective endpoint omits unavailable IDs by returning null. The editor falls back to the personal book with a notice. Clearing the choice restores the previous current-book behavior.
+### Platform work this depends on (0066)
 
-`docker build --target test .` passed 29 tests and `docker build -f Web.Dockerfile .` passed with zero Svelte errors or warnings. The live Shell browser workflows have not run.
+These parts of PRD 0066 are not merged in the platform. Contacts works without them, but administrators have no page for its settings until they are.
 
-### Administration and diagnosis
+- Administrative Gateway routes for application settings: [platform PR 204](https://github.com/fuzzypeanut/fuzzypeanut/pull/204).
+- Server and Organization settings pages: [platform PR 207](https://github.com/fuzzypeanut/fuzzypeanut/pull/207).
+- The member diagnosis page: [platform PR 212](https://github.com/fuzzypeanut/fuzzypeanut/pull/212).
+- The number of books already shared with the organization, shown beside the setting: platform branch `codex/0066-contacts-sharing-summary`, commit `3381907`, not pushed on 2026-12-27. It reads `existingSharedBooks` from the organization settings route, which Contacts already returns. **C-2 closes when this is merged and checked against Contacts.**
 
-| Criterion | Acceptance | Verification |
-| --- | --- | --- |
-| C-1, C-5 | The Gateway's administrative delegation plus the applicable settings grant is required on every call. Diagnosis records a view and returns only whether the private book preference is set. | settings_admin checks workspace refusal, member isolation and the exact diagnostic response |
-| C-2, C-3 | Existing organization shares stay usable. The SDK override resolver controls new sharing grants and organization writes under a server lock. Earlier organization settings take effect again on unlock. | settings_admin checks direct create, edit, lock, unlock and retained shares |
+## Behavior
 
-### Local verification, 2026-12-26
+- Migration 0016 stores the personal choice and 0017 the sharing policy. They follow import migration 0015 (PRD 0055).
+- The personal setting stores a book ID, including one that is no longer usable, until the member clears or replaces it. The effective endpoint returns null for such a book. The editor then uses the personal book and says so. Clearing the choice restores the previous current-book behavior.
+- A refused organization-wide share returns `ORGANIZATION_SHARING_OFF`. The dialog reloads the policy and explains the refusal.
+- Every administrative call needs the Gateway's administrative delegation and the matching settings grant. Each successful diagnosis is recorded without values.
 
-Tested migrations 0016 and 0017 against Contacts main `29eb1e7` and platform `4d7febda3425cd5e24d0e1f4605308411d69214f`. The SDK, design system and compatibility pin moved together for the separately authorized settings operations. The integration branch includes import migration 0015 and settings migrations 0016 and 0017. Both package manifests target 0017.
+## Verification
 
-The combined `bash tests/compat.sh pinned service` run passed 29 Rust tests before Docker lost an intermediate image while packaging the runtime. The following checks passed separately using tagged images and the same platform revision.
+Run on 2026-12-27, Linux AMD64, against platform `4d7febda3425cd5e24d0e1f4605308411d69214f`:
 
-- `docker build --target build -t fp-contacts-0069-local-build .` and `docker build -t fp-contacts-0069-local .` built the static service and ran the Rust suite.
-- `docker build --target build -f Web.Dockerfile -t fp-contacts-0069-local-web-build .` built the module with zero Svelte errors or warnings.
-- `bash tests/manifest.sh` with FP_PLATFORM_DIR and FP_TEST_DIST pointing to the pinned platform and built module validated the signed packages and all five settings operations.
-- `bash tests/run.sh` with the pinned platform, candidate Contacts, platform Authorization and previous Contacts images passed the retained-data upgrade and full service suite. This includes the sharing override matrix, authorization and replay checks, stale preference fallback, raw private diagnosis and protected journals.
-- On the integrated branch the runtime build passed all 29 Rust tests. With tagged images, `bash tests/manifest.sh` and `bash tests/run.sh` passed again, including the upgrade from main and the optional inherited server override and shared-book count on authorized organization reads. PUT receipts retain their original shape. Diagnosis uses the private setting result and never sends a book name.
-- `FP_CONTACTS_SIGNED_BROWSER=1 bash tests/run.sh` passed both Chromium workflows using the [isolated browser setup](../../compat/README.md). The editor saved a preferred book, created a contact there and saw a fallback notice after revocation. The owner could only delete the empty book. The test used the real Shell frontend and signed Contacts module with a synthetic session, catalog and routing fixture. Live Gateway and Registry installation, integrated administrator display and CI remain open.
+- `bash tests/compat.sh pinned service` passed: unit tests, both signed manifests, the upgrade from `main`, the full service suite and 44 recorded settings exchanges on all eight settings v1 operations.
+- The isolated browser suite passed with the real Shell frontend, Contacts, Authorization and PostgreSQL. Session, catalog and Gateway are fixtures (`compat/README.md`). Its first run failed in the older bulk-label step, because `tests/browser.mjs` did not wait for a delayed list refresh. The test now waits for it.
+- `bash tools/licenses.sh` passed with no change to the license file.
+
+Not run: installation through Registry admission, the real administrative Gateway and Shell pages, and hosted CI. The compatibility workflow now also runs the browser suite.

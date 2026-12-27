@@ -59,7 +59,7 @@
   async function newContact() {
     const previous = bookId
     await Promise.all([loadBooks(),loadChoice()])
-    const destination = choice ? (unavailable ? '' : choice) : bookId
+    const destination = choice ? (unavailable ? '' : choice) : readOnly ? '' : bookId
     if (destination !== previous) await switchBook(destination)
     if (unavailable) notice = 'Your preferred address book is unavailable. Using your personal address book.'
     else if (choice) notice = 'Adding to ' + activeBook?.name + '.'
@@ -154,9 +154,12 @@
   const sharingSetting = 'org.fuzzypeanut.contacts.organization-sharing'
   type Sharing = {value:boolean; source:'server'|'organization'; locked:boolean}
   let sharing = $state<Sharing|null>(null)
-  async function changeBook(book?:Book) {
+  async function loadSharing() {
     const effective = await context.request<{values:Record<string,Sharing|null>}>('/settings/effective')
     sharing = effective.values[sharingSetting]
+  }
+  async function changeBook(book?:Book) {
+    await loadSharing()
     editingBook = book
     bookName = book?.name ?? ''
     bookAccess = book?.access ?? 'private'
@@ -195,6 +198,12 @@
       if (!context.signal.aborted) {
         const status = typeof reason === 'object' && reason ? Reflect.get(reason,'status') : undefined
         const code = typeof reason === 'object' && reason ? Reflect.get(reason,'code') : undefined
+        // The policy changed while the dialog was open. Refresh it so the choices match.
+        if (code === 'ORGANIZATION_SHARING_OFF') {
+          await loadSharing().catch(() => undefined)
+          error = 'Sharing with the whole organization is turned off. Choose another access level.'
+          return
+        }
         // Access to the selected book may have changed since it was loaded.
         if ((status === 403 || status === 404) && await recoverSelection().catch(() => false)) return
         error = code === 'BOOK_NOT_EMPTY' ? 'Move or delete the contacts in this address book before deleting it.' :
@@ -389,7 +398,7 @@
   <PageHeader title="Contacts">
     {#snippet actions()}
       <div class="fp-toolbar primary-toolbar" role="group" aria-label="Contacts actions">
-      {#if !readOnly}<Button primary onclick={() => void run(newContact)} disabled={pending}>New contact</Button>{/if}
+      {#if !readOnly || (choice && !unavailable)}<Button primary onclick={() => void run(newContact)} disabled={pending}>New contact</Button>{/if}
       {#if loaded}
         <label class="search-control">Search contacts
           <input class="fp-input" type="search" bind:value={search} maxlength="160" placeholder="Name, email or phone" oninput={() => {mobileNav=false; if (mode === 'view') void back(false)}}>

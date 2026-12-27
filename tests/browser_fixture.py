@@ -42,7 +42,9 @@ def serve(accounts, token):
                 if self.headers.get("X-FP-Organization") != org:
                     return self.reply({},403)
                 headers = {k:self.headers[k] for k in ("Content-Type","Idempotency-Key","If-Match") if k in self.headers}
-                headers["Authorization"] = "Bearer "+token(org, actor)
+                # Stands in for the administrative Gateway. Authorization still checks the settings grant.
+                admin = {"delegated_by":"admin-gateway"} if self.headers.get("X-Fixture-Administration") else {}
+                headers["Authorization"] = "Bearer "+token(org, actor, **admin)
                 peer = HTTPSConnection("client",8080,context=tls,timeout=10)
                 try:
                     peer.request(self.command,self.path,body,headers)

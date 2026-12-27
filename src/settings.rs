@@ -117,6 +117,7 @@ pub const ORGANIZATION: &str = "/api/v1/plugins/org.fuzzypeanut.contacts/setting
 pub const DIAGNOSIS: &str = "/api/v1/plugins/org.fuzzypeanut.contacts/settings/diagnosis/{member}";
 pub const COUNT: &str = "/api/v1/plugins/org.fuzzypeanut.contacts/books/organization-count";
 const SHARING: &str = "org.fuzzypeanut.contacts.organization-sharing";
+const SHARING_OFF: Fault = Fault(StatusCode::FORBIDDEN, "ORGANIZATION_SHARING_OFF", "Organization-wide sharing is turned off.");
 
 async fn admin(app: &App, headers: &HeaderMap, permission: Permission, member: Option<Uuid>) -> Result<Claims, Fault> {
     let who = actor(app, headers).await?;
@@ -173,7 +174,7 @@ async fn sharing(db: &mut PgConnection, org: &str) -> Result<Option<OverrideResu
 }
 
 pub async fn require_sharing(db: &mut PgConnection, org: &str) -> Result<(), Fault> {
-    if sharing(db, org).await?.is_some_and(|s| s.value != true) { return Err(DENIED); }
+    if sharing(db, org).await?.is_some_and(|s| s.value != true) { return Err(SHARING_OFF); }
     Ok(())
 }
 
