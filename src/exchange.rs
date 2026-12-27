@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, io::Cursor, sync::Arc};
+use std::{collections::{HashMap, HashSet}, io::Cursor, sync::Arc};
 use uuid::Uuid;
 
 pub(crate) const IMPORT: &str = "/api/v1/plugins/org.fuzzypeanut.contacts/import";
@@ -183,6 +183,11 @@ fn parse_vcard_import(text: &str) -> Result<Vec<(Fields, Option<String>)>, Fault
         }).collect()
 }
 
+// Compare mapped source fields, never the editable destination or the raw file.
+fn source_digest(field: &Fields) -> Result<Vec<u8>, Fault> {
+    Ok(Sha256::digest(serde_json::to_vec(field).map_err(|_| INVALID)?).to_vec())
+}
+
 pub(crate) async fn import(State(app): State<Arc<App>>, headers: HeaderMap, Query(scope): Query<Transfer>,
     Json(input): Json<Import>) -> Result<Response, Fault>
 {
@@ -212,21 +217,25 @@ pub(crate) async fn import(State(app): State<Arc<App>>, headers: HeaderMap, Quer
         let mut rows = Vec::with_capacity(fields.len());
         // Confirmation inserts in order. Only an earlier row that would be inserted can
         // cause a later row to be skipped. Use PostgreSQL's case folding for both paths.
-        let (mut sources, mut names, mut emails) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let (mut sources, mut names, mut emails) = (HashMap::new(), HashSet::new(), HashSet::new());
         for (field, uid) in &fields {
-            let (stored, matched, name, email) =
+            let (stored, matched, name, email, original) =
                 conflict(&mut tx,&who.organization_id,owner,scope.book,field,uid).await?;
-            let known = stored || uid.as_ref().is_some_and(|id| sources.contains(id));
+            let earlier = uid.as_ref().and_then(|id| sources.get(id));
+            let known = stored || earlier.is_some();
+            let incoming = uid.as_ref().map(|_| source_digest(field)).transpose()?;
+            let baseline = if stored { original.as_ref() } else { earlier };
+            let changed = baseline.zip(incoming.as_ref()).map(|(first, next)| first != next);
             let possible_match = matched || names.contains(&name) || emails.contains(&email);
             if !known && !(input.skip_duplicates && possible_match) {
-                if let Some(id) = uid { sources.insert(id); }
+                if let (Some(id), Some(digest)) = (uid, incoming) { sources.insert(id, digest); }
                 names.insert(name);
                 if !email.is_empty() { emails.insert(email); }
             }
             if known { known_sources += 1; }
             else if possible_match { possible.push(field.name.clone()); }
             rows.push(json!({"name":field.name,"email":field.email,"telephone":field.telephone,
-                             "existingSource":known,"possibleDuplicate":!known&&possible_match}));
+                             "existingSource":known,"sourceChanged":changed,"possibleDuplicate":!known&&possible_match}));
         }
         return Ok(Json(json!({"count":fields.len(),"rows":rows,"possibleDuplicates":possible,
             "knownSources":known_sources,"confirmation":URL_SAFE_NO_PAD.encode(digest)})).into_response());
@@ -263,11 +272,12 @@ pub(crate) async fn import(State(app): State<Arc<App>>, headers: HeaderMap, Quer
         if input.skip_duplicates &&
             conflict(&mut tx,&who.organization_id,owner,scope.book,&field,&uid).await?.1
         { continue; }
-        let inserted = sqlx::query("INSERT INTO contact (organization,actor,id,name,email,telephone,profile,book_id,groups,labels,import_uid)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,coalesce($9,'{}'),coalesce($10,'{}'),$11) ON CONFLICT DO NOTHING")
+        let original = uid.as_ref().map(|_| source_digest(&field)).transpose()?;
+        let inserted = sqlx::query("INSERT INTO contact (organization,actor,id,name,email,telephone,profile,book_id,groups,labels,import_uid,import_source_digest)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,coalesce($9,'{}'),coalesce($10,'{}'),$11,$12) ON CONFLICT DO NOTHING")
             .bind(&who.organization_id).bind(owner).bind(Uuid::new_v4()).bind(field.name)
             .bind(field.email).bind(field.telephone).bind(field.profile.map(sqlx::types::Json))
-            .bind(scope.book).bind(field.groups).bind(field.labels).bind(uid).execute(&mut *tx).await?;
+            .bind(scope.book).bind(field.groups).bind(field.labels).bind(uid).bind(original).execute(&mut *tx).await?;
         affected += inserted.rows_affected() as i32;
     }
     sqlx::query("INSERT INTO contact_import (organization,actor,request_id,book_id,request_digest,affected) VALUES ($1,$2,$3,$4,$5,$6)")
@@ -280,12 +290,14 @@ pub(crate) async fn import(State(app): State<Arc<App>>, headers: HeaderMap, Quer
 async fn conflict(
     db: &mut sqlx::PgConnection, organization: &str, owner: Uuid, book: Option<Uuid>,
     field: &Fields, uid: &Option<String>,
-) -> Result<(bool, bool, String, String), Fault> {
+) -> Result<(bool, bool, String, String, Option<Vec<u8>>), Fault> {
     Ok(sqlx::query_as("SELECT
-        EXISTS (SELECT FROM contact WHERE organization=$1 AND actor=$2 AND book_id IS NOT DISTINCT FROM $3 AND import_uid=$4),
+        source.id IS NOT NULL,
         EXISTS (SELECT FROM contact WHERE organization=$1 AND actor=$2 AND book_id IS NOT DISTINCT FROM $3
              AND (lower(name)=lower($5) OR ($6<>'' AND lower(email)=lower($6)))),
-        lower($5), lower($6)")
+        lower($5), lower($6), source.import_source_digest
+        FROM (VALUES (1)) AS input LEFT JOIN contact AS source
+        ON source.organization=$1 AND source.actor=$2 AND source.book_id IS NOT DISTINCT FROM $3 AND source.import_uid=$4")
         .bind(organization).bind(owner).bind(book).bind(uid).bind(&field.name).bind(&field.email)
         .fetch_one(db).await?)
 }

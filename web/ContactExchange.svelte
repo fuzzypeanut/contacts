@@ -6,7 +6,7 @@
 
   type Format = 'csv'|'vcard'
   type Book = {id:string;name:string;owned:boolean;access:'private'|'view'|'edit';role:'owner'|'edit'|'view'}
-  type Row = {name:string; email:string; telephone:string; existingSource:boolean; possibleDuplicate:boolean}
+  type Row = {name:string; email:string; telephone:string; existingSource:boolean; sourceChanged:boolean|null; possibleDuplicate:boolean}
   type Preview = {count:number;confirmation:string;possibleDuplicates:string[];knownSources:number;rows:Row[]}
   const guides = {
     file: {label:'CSV or vCard file', help:''},
@@ -203,7 +203,8 @@
         <ul class="preview-list">
           {#each preview.rows as row}
             <li><strong>{row.name}</strong> {row.email || row.telephone}
-              {#if row.existingSource}<small>Repeated source ID</small>
+              {#if row.sourceChanged}<small>Different details for the same source ID. The first copy will be kept. Review any changes manually.</small>
+              {:else if row.existingSource}<small>Repeated source ID</small>
               {:else if row.possibleDuplicate}<small>Possible duplicate</small>{/if}
             </li>
           {/each}

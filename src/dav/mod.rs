@@ -1101,6 +1101,7 @@ async fn transfer(
         sqlx::query(
             "UPDATE contact SET actor=$4,book_id=$5,dav_name=$6,
                 import_uid=CASE WHEN book_id IS NOT DISTINCT FROM $5 AND actor=$4 THEN import_uid END,
+                import_source_digest=CASE WHEN book_id IS NOT DISTINCT FROM $5 AND actor=$4 THEN import_source_digest END,
                 edited_at=clock_timestamp()
              WHERE organization=$1 AND actor=$2 AND id=$3",
         )

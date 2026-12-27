@@ -68,6 +68,7 @@ INSERT INTO contact (organization,actor,id,name,email,telephone,book_id) VALUES
     ('org-legacy','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','20000000-0000-4000-8000-000000000001','Legacy Private Card','private@example.invalid','','10000000-0000-4000-8000-000000000001'),
     ('org-legacy','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','20000000-0000-4000-8000-000000000002','Legacy Reader Card','reader@example.invalid','','10000000-0000-4000-8000-000000000002'),
     ('org-legacy','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','20000000-0000-4000-8000-000000000003','Legacy Editor Card','editor@example.invalid','','10000000-0000-4000-8000-000000000003');
+UPDATE contact SET import_uid='legacy-source' WHERE organization='org-legacy' AND id='20000000-0000-4000-8000-000000000001';
 SQL
     echo "PASS previous release $upgrade migrated and seeded retained books and contacts"
 fi

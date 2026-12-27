@@ -411,6 +411,16 @@ def guided_import():
     assert add_vcard(vcard)[1]["affected"] == 1
     repeated, result = add_vcard(vcard.replace("Portable Source","Renamed Source"))
     assert repeated["knownSources"] == 1 and result["affected"] == 0
+    assert repeated["rows"][0]["sourceChanged"] is True
+    same, result = add_vcard(vcard)
+    assert same["rows"][0]["sourceChanged"] is False and result["affected"] == 0
+    profile_change, result = add_vcard(vcard.replace("END:VCARD", "NOTE:New note\r\nEND:VCARD"))
+    assert profile_change["rows"][0]["sourceChanged"] is True and result["affected"] == 0
+    skipped = vcard.replace("portable-source-id", "batch-id").replace("Portable Source", "Ada Example")
+    kept = skipped.replace("Ada Example", "New Batch Contact")
+    review = request("POST", path="import", params=vc_scope,
+                     fields={"text":skipped + kept + kept + skipped, "skip_duplicates":True})
+    assert [r["sourceChanged"] for r in review["rows"]] == [None, None, False, True]
     assert "UID:portable-source-id\r\n" in request(path="export",params=vc_scope)["text"]
     # Earlier rows count only if the selected policy actually inserts them.
     batch = {"text":"name,email\nFirst One,one@example.invalid\nFIRST ONE,two@example.invalid\n"
@@ -443,6 +453,9 @@ def guided_import():
     changed = {"text":vcard.replace("Portable Source","Changed Source")}
     new = request("POST", path="import", params=target, fields=changed, who=editor)
     assert new["knownSources"] == 1
+    assert new["rows"][0]["sourceChanged"] is True
+    unchanged = request("POST", path="import", params=target, fields={"text":vcard}, who=editor)
+    assert unchanged["rows"][0]["sourceChanged"] is False
     changed["confirmation"] = new["confirmation"]
     request("POST", path="import", params=target, fields=changed, who=editor, key=key, expected=409)
     assert request("POST", path="import", params=target, fields=changed, who=editor) == {"affected":0}
@@ -616,6 +629,9 @@ def legacy_books():
     assert [c["name"] for c in get(params={"book":readers}, who=other)["items"]] == ["Legacy Reader Card"]
     get(params={"book":private}, who=other, expected=404)
     assert get(id="20000000-0000-4000-8000-000000000001", params={"book":private})["email"] == "private@example.invalid"
+    preview = get(method="POST", path="import", params={"book":private, "format":"vcard"},
+                  fields={"text":card("legacy-source", "Changed legacy source")})
+    assert preview["knownSources"] == 1 and preview["rows"][0]["sourceChanged"] is None
     fields = dict(name="Retained edit", email="", telephone="")
     get(method="POST", fields=fields, params={"book":readers}, who=other, expected=403)
     created = get(method="POST", fields=fields, params={"book":editors}, who=other, expected=201)
@@ -1156,6 +1172,17 @@ def carddav_copy_move():
     assert b"unbind" in body
     _, body = device("DELETE", f"books/{first}/", books=both, expected=403)
     assert b"need-privileges" in body
+    # Renames retain source identity. Moving to another book clears the UID and its comparison baseline.
+    source = {"book":first, "format":"vcard"}
+    incoming = {"text":card("move-source", "Transferred Source")}
+    preview = request("POST", path="import", params=source, fields=incoming)
+    assert request("POST", path="import", params=source, fields={**incoming, "confirmation":preview["confirmation"]}) == {"affected":1}
+    item, = request(params={"book":first, "q":"Transferred Source"})["items"]
+    transfer("MOVE", f"books/{first}/{item['id']}.vcf", f"/dav/carddav/books/{first}/renamed.vcf", 201)
+    assert request("POST", path="import", params=source, fields=incoming)["rows"][0]["sourceChanged"] is False
+    transfer("MOVE", f"books/{first}/renamed.vcf", f"/dav/carddav/books/{second}/moved.vcf", 201)
+    moved = request("POST", path="import", params={**source,"book":second}, fields=incoming)
+    assert moved["knownSources"] == 0 and moved["rows"][0]["sourceChanged"] is None
     print("PASS CardDAV COPY and MOVE across selected books: Destination, Overwrite, If, UID conflicts, identity, tombstones and privileges")
 
 def carddav_expand():
