@@ -48,7 +48,9 @@ On 2026-12-26 and again on 2026-12-27 with version `1.0.0-dev.29`, `bash tests/c
 | Microsoft Graph | Default and selected folder, pagination, refused consent, continuation to a foreign origin denied | Entra registration and real accounts |
 | Remote CardDAV | Discovery, book selection, list and multiget, foreign redirect and home denied, private DNS answer denied, wrong password | A real HTTPS CardDAV server |
 | Safe, explicit migration | No write before confirmation, repeated import adds nothing, changed source flagged without touching a local edit, identifiers scoped to provider, account, record and destination book; the source saw only reads | Real sources |
-| Failures, isolation and operations | Licence refusal, expired and revoked credentials, partial data, isolation between people and organizations, restart, access journal, no credential in the database or logs | Compose and Helm installation, browser run, verified compatibility list |
+| Failures, isolation and operations | Licence refusal, expired and revoked credentials, partial data, isolation between people and organizations, restart, access journal, no credential in the database or logs | Compose and Helm installation, signed Shell browser run, verified compatibility list |
+
+On 2026-12-27, at commit `95aed08` with version `1.0.0-dev.31` on AMD64, `bash tests/compat.sh pinned service`, `bash tests/scaffold.sh HEAD` and `bash tools/licenses.sh` passed. `tests/source-browser.mjs` passed in Chromium against the built module with a stubbed Shell context: selection, paging, retry, sign-in return, refusal and a narrow screen. The signed Shell browser suites, Registry installation and Helm have not run with the direct imports.
 
 Provisional decisions, 2026-12-27, each the restrictive choice:
 
