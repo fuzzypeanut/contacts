@@ -22,13 +22,16 @@ def check(schema, value):
 SHARING = "org.fuzzypeanut.contacts.organization-sharing"
 DEFAULT = {"value": True, "source": None, "locked": False}
 resolved = {"$ref": "#/components/schemas/ResolvedItem", "components": contract["components"]}
-supported = Draft202012Validator(resolved).is_valid(DEFAULT)
+# Probe the rule alone, so a contract that has it but rejects Contacts' exact value still fails below.
+supported = Draft202012Validator(resolved).is_valid({"value": True, "source": None})
 defaults = 0
 
 for line in open(sys.argv[2]):
     exchange = json.loads(line)
-    if exchange["path"].startswith(("settings/effective", "settings/diagnosis/")) \
-            and exchange["response"]["values"].get(SHARING) == DEFAULT:
+    policy = exchange["response"].get("values", {}).get(SHARING)
+    if isinstance(policy, dict) and "source" in policy and policy["source"] is None:
+        # Compare the JSON text, because Python treats 1 and true as equal.
+        assert json.dumps(policy, sort_keys=True) == json.dumps(DEFAULT, sort_keys=True), policy
         defaults += 1
         if not supported:
             del exchange["response"]["values"][SHARING]
@@ -41,7 +44,9 @@ for line in open(sys.argv[2]):
     seen.add((exchange["method"], route))
     count += 1
 
-expected = {(method, route) for route, operations in contract["paths"].items() for method in operations}
+# A diagnostic test exists only for a setting that declares one, and Contacts declares none.
+expected = {(method, route) for route, operations in contract["paths"].items() for method in operations
+            if not route.startswith("/settings/diagnosis/{member}/test/")}
 assert defaults, "no built-in default was recorded"
 assert seen == expected, sorted(expected - seen)
 print(f"PASS {count} recorded settings exchanges on all {len(expected)} operations match the settings v1 contract")
