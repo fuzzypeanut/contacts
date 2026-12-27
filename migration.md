@@ -16,10 +16,10 @@ Contacts can also read a source account once, without a file: Google Contacts, M
 Choose the source and connect. Google and Microsoft ask for your consent on their own page. For CardDAV, enter the approved server address, your user name and an app password if the provider offers one. Choose a source address book, load a page, clear any contact you do not want, then preview and import as with a file. Repeat for the next page. If a connection ends or a page fails, connect or try again: contacts already imported are recognized and skipped.
 
 - Contacts only reads. It asks for read-only access and sends no change to the source.
-- A page holds up to 50 contacts, fewer if a CardDAV server sends more than 4 MiB for them, and one source address book up to 10,000.
+- A page holds up to 50 contacts, fewer if a CardDAV server sends more than 4 MiB for them or takes longer than 8 seconds, and one source address book up to 10,000.
 - The sign-in or password is kept only in the memory of the Contacts service, for at most 30 minutes. Closing the window, a refusal by the source or a restart ends it earlier. No refresh token is requested.
 - Names, email addresses, telephone numbers, postal addresses, organization, job title and notes are imported. Outlook categories and CardDAV categories become groups. Photographs, birthdays, other fields, Google labels and nested Outlook folders are not imported.
-- A contact without any name, email address, telephone number or organization, or with a value longer than Contacts allows, is listed and left out. So is a CardDAV card that cannot be read or, on a server that sends photographs although they are not requested, a card over 256 KiB.
+- A contact without any name, email address, telephone number or organization, or with a value longer than Contacts allows, is listed and left out. So is a CardDAV card that cannot be read, that the server does not send within 8 seconds in two attempts, or, on a server that sends photographs although they are not requested, a card over 256 KiB.
 - One person can use one source at a time. If the service is busy, try again.
 - Contacts records who connected, read or closed which source origin before it does so, and then the outcome, without the account name, credential or contacts.
 

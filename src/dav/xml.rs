@@ -17,6 +17,9 @@ const REPLY: Limits = Limits { body: REPLY_LIMIT, elements: 80_000, text: 256 * 
     // Some servers declare their namespaces again on every response or property.
     namespaces: 80_000 };
 const ATTRIBUTES: usize = 8;
+/// Everything in one start tag, with namespace declarations and prefixed attributes. The reader compares each one with
+/// all before it, so this bound keeps the work proportional to the size of the document.
+const DECLARED: usize = 16;
 const ATTRIBUTE_BYTES: usize = 256;
 
 /// One element of a request body: namespace, local name, unqualified attributes, children and text.
@@ -130,7 +133,10 @@ fn parse_within(bytes: &[u8], limits: &Limits) -> Result<Option<Element>, XmlErr
                     return Err(Invalid);
                 }
                 let mut attrs = Vec::new();
-                for attribute in node.attributes() {
+                for (index, attribute) in node.attributes().enumerate() {
+                    if index >= DECLARED {
+                        return Err(Invalid);
+                    }
                     let attribute = attribute.map_err(|_| Invalid)?;
                     if attribute.value.len() > ATTRIBUTE_BYTES {
                         return Err(Invalid);
@@ -317,6 +323,19 @@ mod tests {
         assert_eq!(tree.all(DAV_NS, "response").count(), 2000);
         // A request keeps its small bound.
         assert!(invalid(&format!("<D:multistatus xmlns:D=\"DAV:\">{}</D:multistatus>", one.repeat(20))));
+    }
+
+    #[test]
+    fn xml_bounds_what_one_element_declares() {
+        let element = |count: usize, one: fn(usize) -> String| format!("<x {}/>", (0..count).map(one).collect::<Vec<_>>().join(" "));
+        let declared = |i| format!("xmlns:n{i}=\"u\"");
+        assert!(parse_reply(element(DECLARED, declared).as_bytes()).is_ok());
+        // Attributes with a prefix are not kept, but they count.
+        for one in [declared as fn(usize) -> String, |i| format!("xml:a{i}=\"v\"")] {
+            for count in [DECLARED + 1, 60_000] {
+                assert_eq!(parse_reply(element(count, one).as_bytes()), Err(XmlError::Invalid));
+            }
+        }
     }
 
     #[test]

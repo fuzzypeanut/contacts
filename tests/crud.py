@@ -1298,8 +1298,8 @@ def source_prepare(address):
     write("source-log", "")
     write("source-ready", "ready")
 
-def source(expected=200, reason=None, who=actor, org="org-first", **fields):
-    answer = request("POST", path="import-source", fields=fields, who=who, org=org, expected=expected)
+def source(expected=200, reason=None, who=actor, org="org-first", timeout=5, **fields):
+    answer = request("POST", path="import-source", fields=fields, who=who, org=org, expected=expected, timeout=timeout)
     assert reason is None or answer["code"] == reason, answer
     return answer
 
@@ -1415,7 +1415,8 @@ def direct_import():
     linked = source(**DAV_LOGIN)
     people = "https://dav.source.test/dav/books/people/"
     assert linked["folders"] == [{"id":people,"name":"People & friends"}, {"id":"https://dav.source.test/dav/books/empty/","name":"Empty"},
-        {"id":"https://dav.source.test/dav/books/photos/","name":"Photos"}]
+        {"id":"https://dav.source.test/dav/books/photos/","name":"Photos"},
+        {"id":"https://dav.source.test/dav/books/late/","name":"Late"}]
     read = dict(operation="read", connection=linked["connection"], page=0)
     assert source(**read, folder="https://dav.source.test/dav/books/empty/") == {"contacts":[], "skipped":[], "next":False}
     page = source(**read, folder=people)
@@ -1438,6 +1439,11 @@ def direct_import():
         page_number, more = page_number + 1, page["next"]
     assert received == [f"Photo {i:02}" for i in range(40) if i != 7] and skipped == ["07.vcf"], (received, skipped)
     assert page_number > 2
+    # A page without an answer in time is cut too. A card that is slow twice on its own is left out, and the next one is read.
+    late = dict(read, folder="https://dav.source.test/dav/books/late/")
+    assert source(**late, timeout=40) == {"contacts":[], "skipped":["0.vcf"], "next":True}
+    page = source(**{**late, "page":1})
+    assert [c["name"] for c in page["contacts"]] == ["Late 1"] and page["skipped"] == [] and not page["next"]
 
     # One person's slow source leaves the service usable, for that person too.
     from concurrent.futures import ThreadPoolExecutor
@@ -1470,6 +1476,8 @@ def direct_import():
     log = [json.loads(line) for line in (root/"source-log").read_text().splitlines()]
     assert {method for host, method, path in log if not path.endswith("/token")} == {"GET", "PROPFIND", "REPORT"}
     assert all(method == "POST" for host, method, path in log if path.endswith("/token"))
+    # Both cards, then the slow one twice, then the other one.
+    assert [method for host, method, path in log if path == "/dav/books/late/"] == ["PROPFIND"] + ["REPORT"] * 4
     assert "unpinned.source.test" not in {host for host, *_ in log}, "a private DNS answer must not be used"
     print("PASS CardDAV import: discovery, selection, redirect and address policy, partial data, changed source; no source was changed")
 

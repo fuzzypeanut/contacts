@@ -57,6 +57,9 @@ CARDS = {
 PHOTOS = {f"/dav/books/photos/{i:02}.vcf": f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:photo-{i}\r\nFN:Photo {i:02}\r\nPHOTO;ENCODING=b;TYPE=JPEG:"
           + "A" * (300_000 if i == 7 else 150_000) + "\r\nEND:VCARD\r\n" for i in range(40)}
 
+# The server never answers in time for a page with the first card.
+LATE = {f"/dav/books/late/{i}.vcf": f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:late-{i}\r\nFN:Late {i}\r\nEND:VCARD\r\n" for i in range(2)}
+
 
 def multistatus(*responses):
     return ("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\">"
@@ -163,7 +166,13 @@ class Source(BaseHTTPRequestHandler):
             assert self.headers["Depth"] == "1"
             return xml((path, "<d:resourcetype><d:collection/></d:resourcetype>"), ("/dav/books/people/", book.format("People &amp; friends")),
                        ("/dav/books/empty/", book.format("Empty")),
-                       ("/dav/books/photos/", book.format("Photos")))
+                       ("/dav/books/photos/", book.format("Photos")), ("/dav/books/late/", book.format("Late")))
+        if self.command == "PROPFIND" and path == "/dav/books/late/":
+            return xml((path, book.format("Late")), *((card, "<d:resourcetype/><d:getetag>\"1\"</d:getetag>") for card in LATE))
+        if self.command == "REPORT" and path == "/dav/books/late/":
+            if "/dav/books/late/0.vcf" in body:
+                time.sleep(10)
+            return xml(*((card, f"<c:address-data>{escape(text)}</c:address-data>") for card, text in LATE.items() if card in body))
         if self.command == "PROPFIND" and path == "/dav/books/photos/":
             return xml((path, book.format("Photos")), *((card, "<d:resourcetype/><d:getetag>\"1\"</d:getetag>") for card in PHOTOS))
         if self.command == "REPORT" and path == "/dav/books/photos/":

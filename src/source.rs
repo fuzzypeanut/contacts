@@ -47,9 +47,14 @@ const EXPIRED: Fault = Fault(StatusCode::CONFLICT, "IMPORT_SOURCE_EXPIRED", "Con
 const REFUSED: Fault = Fault(StatusCode::CONFLICT, "IMPORT_SOURCE_REFUSED", "The import source refused access.");
 const LIMITED: Fault = Fault(StatusCode::TOO_MANY_REQUESTS, "IMPORT_SOURCE_LIMITED", "The import source is busy. Try again later.");
 const FAILED: Fault = Fault(StatusCode::BAD_GATEWAY, "IMPORT_SOURCE_FAILED", "The import source did not answer correctly. Try again.");
-// Two kinds of failure a smaller page can avoid. Outside this module both are FAILED.
+// Two kinds of failure a smaller page can avoid. Outside a page both are FAILED.
 const UNREADABLE: Fault = Fault(StatusCode::BAD_GATEWAY, "UNREADABLE", "");
 const SLOW: Fault = Fault(StatusCode::BAD_GATEWAY, "SLOW", "");
+
+fn too_much(fault: &Fault) -> bool { fault.1 == UNREADABLE.1 || fault.1 == SLOW.1 }
+
+/// A request that ran out of time after connecting is slow. A server that cannot be reached has failed.
+fn broken(error: reqwest::Error) -> Fault { if error.is_timeout() && !error.is_connect() { SLOW } else { FAILED } }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -195,7 +200,7 @@ impl Drop for Turn<'_> {
 
 async fn bounded<T>(limit: Duration, operation: impl Future<Output = Result<T, Fault>>) -> Result<T, Fault> {
     tokio::time::timeout(limit, operation).await.unwrap_or(Err(FAILED))
-        .map_err(|fault| if fault.1 == UNREADABLE.1 || fault.1 == SLOW.1 { FAILED } else { fault })
+        .map_err(|fault| if too_much(&fault) { FAILED } else { fault })
 }
 
 fn held<T>(map: &Mutex<T>) -> MutexGuard<'_, T> { map.lock().unwrap_or_else(|error| error.into_inner()) }
@@ -332,7 +337,7 @@ impl Sources {
                 Body::Form(fields) => request.form(fields),
                 Body::Xml(text) => request.header(header::CONTENT_TYPE, "application/xml; charset=utf-8").body((*text).to_owned()),
             };
-            let mut reply = request.send().await.map_err(|_| FAILED)?;
+            let mut reply = request.send().await.map_err(broken)?;
             let status = reply.status();
             if matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) {
                 let delay = reply.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
@@ -348,7 +353,7 @@ impl Sources {
             }
             let location = reply.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_owned);
             let mut bytes = Vec::new();
-            while let Some(chunk) = reply.chunk().await.map_err(|error| if error.is_timeout() { SLOW } else { FAILED })? {
+            while let Some(chunk) = reply.chunk().await.map_err(broken)? {
                 if bytes.len() + chunk.len() > xml::REPLY_LIMIT { return Err(UNREADABLE); }
                 bytes.extend_from_slice(&chunk);
             }
@@ -496,7 +501,7 @@ impl Sources {
         let found = if start.path() == "/" {
             let known = start.join("/.well-known/carddav").map_err(|_| INVALID)?;
             match self.dav("PROPFIND", &known, secret, "0", FIND).await {
-                Err(error) if error.1 == FAILED.1 || error.1 == UNREADABLE.1 => self.dav("PROPFIND", start, secret, "0", FIND).await?,
+                Err(error) if error.1 == FAILED.1 || too_much(&error) => self.dav("PROPFIND", start, secret, "0", FIND).await?,
                 other => other?,
             }
         } else { self.dav("PROPFIND", start, secret, "0", FIND).await? };
@@ -568,19 +573,21 @@ impl Sources {
         }
         let steps = all.get_mut(&folder.id).ok_or(UNAVAILABLE)?;
         if steps.is_empty() && page == 0 { return Ok((Vec::new(), false)); }
+        let mut again = false;
         loop {
             // A page that is too large or slow is cut in half for good, so trying again continues from there. A single
-            // card that cannot be read is listed as left out and does not block the cards after it.
+            // card that cannot be read, or is slow twice, is listed as left out and does not block the cards after it.
             let Some(Step::Cards(cards)) = steps.get(page) else { break };
             let book = Url::parse(&folder.id).map_err(|_| UNAVAILABLE)?;
             match self.dav_page(&connection.secret, &book, cards).await {
                 Ok(items) => return Ok((items, page + 1 < steps.len())),
-                Err(fault) if cards.len() > 1 && (fault.1 == UNREADABLE.1 || fault.1 == SLOW.1) => {
+                Err(fault) if cards.len() > 1 && too_much(&fault) => {
                     let mut first = cards.clone();
                     let rest = first.split_off(first.len() / 2);
                     steps.splice(page..=page, [Step::Cards(first), Step::Cards(rest)]);
                 }
-                Err(fault) if fault.1 == UNREADABLE.1 => {
+                Err(fault) if fault.1 == SLOW.1 && !again => again = true,
+                Err(fault) if too_much(&fault) => {
                     let items = cards.iter().map(|path| Item { source: path.clone(), fields: Err(card_label(path)) }).collect();
                     return Ok((items, page + 1 < steps.len()));
                 }
@@ -936,6 +943,8 @@ mod tests {
         assert!(matches!(result, Err(fault) if fault.1 == FAILED.1));
         let result: Result<(), Fault> = bounded(DEADLINE, async { Err(UNREADABLE) }).await;
         assert!(matches!(result, Err(fault) if fault.1 == FAILED.1));
+        let result: Result<(), Fault> = bounded(DEADLINE, async { Err(SLOW) }).await;
+        assert!(matches!(result, Err(fault) if fault.1 == FAILED.1));
     }
 
     #[test]
@@ -960,7 +969,8 @@ mod tests {
             assert!(same_origin(&base, target).is_err(), "{target}");
         }
         assert!(graph_contacts("a/../b").is_ok_and(|url| url.path() == "/v1.0/me/contactFolders/a%2F..%2Fb/contacts"));
-        for value in ["https://127.0.0.1/", "https://[::1]/", "http://a.test/", "https://u@a.test/", "https://a.test/#x"] {
+        for value in ["https://127.0.0.1/", "https://[::1]/", "http://a.test/", "https://u@a.test/", "https://a.test/#x", "https://127.1/",
+            "https://2130706433/", "https://0x7f.1/", "https://a.127.1/"] {
             assert!(address(value).is_none(), "{value}");
         }
     }
