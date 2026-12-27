@@ -9,9 +9,11 @@ pub(crate) const DAV_NS: &str = "DAV:";
 pub(crate) const CARD_NS: &str = "urn:ietf:params:xml:ns:carddav";
 pub(crate) const BODY_LIMIT: usize = 256 * 1024;
 const DEPTH: usize = 15;
-const ELEMENTS: usize = 4000;
-const TEXT: usize = 1024;
-const HREFS: usize = 1000;
+struct Limits { body: usize, elements: usize, text: usize, hrefs: usize }
+const REQUEST: Limits = Limits { body: BODY_LIMIT, elements: 4000, text: 1024, hrefs: 1000 };
+/// Replies of an approved remote address book hold whole cards and up to one listing of a large book.
+pub(crate) const REPLY_LIMIT: usize = 4 * 1024 * 1024;
+const REPLY: Limits = Limits { body: REPLY_LIMIT, elements: 80_000, text: 256 * 1024, hrefs: 12_000 };
 const ATTRIBUTES: usize = 8;
 const ATTRIBUTE_BYTES: usize = 256;
 const NAMESPACES: usize = 32;
@@ -74,8 +76,17 @@ fn text(bytes: &[u8]) -> Result<&str, XmlError> {
 /// Parse a request body into one element tree. An empty body is `None`. Document type declarations, processing
 /// instructions, undefined entities, unknown prefixes and anything beyond the fixed limits are refused.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Option<Element>, XmlError> {
+    parse_within(bytes, &REQUEST)
+}
+
+/// The same strict parser for a multistatus reply received as a client.
+pub(crate) fn parse_reply(bytes: &[u8]) -> Result<Option<Element>, XmlError> {
+    parse_within(bytes, &REPLY)
+}
+
+fn parse_within(bytes: &[u8], limits: &Limits) -> Result<Option<Element>, XmlError> {
     use XmlError::Invalid;
-    if bytes.len() > BODY_LIMIT {
+    if bytes.len() > limits.body {
         return Err(XmlError::TooLarge);
     }
     if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -85,14 +96,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Option<Element>, XmlError> {
     let mut stack: Vec<Element> = Vec::new();
     let mut root: Option<Element> = None;
     let (mut elements, mut hrefs, mut namespaces) = (0, 0, 0);
-    fn append(stack: &mut [Element], value: &str) -> Result<(), XmlError> {
+    fn append(stack: &mut [Element], value: &str, limit: usize) -> Result<(), XmlError> {
         match stack.last_mut() {
             None if value.trim().is_empty() => Ok(()),
             None => Err(Invalid),
             Some(top) if top.text.is_empty() && value.trim().is_empty() => Ok(()),
             Some(top) => {
                 top.text.push_str(value);
-                if top.text.len() > TEXT {
+                if top.text.len() > limit {
                     Err(Invalid)
                 } else {
                     Ok(())
@@ -110,7 +121,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Option<Element>, XmlError> {
         match event {
             Event::Start(ref node) | Event::Empty(ref node) => {
                 elements += 1;
-                if root.is_some() || elements > ELEMENTS || stack.len() >= DEPTH {
+                if root.is_some() || elements > limits.elements || stack.len() >= DEPTH {
                     return Err(Invalid);
                 }
                 let name = text(node.local_name().into_inner())?.to_owned();
@@ -152,7 +163,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Option<Element>, XmlError> {
                 };
                 if element.is(DAV_NS, "href") {
                     hrefs += 1;
-                    if hrefs > HREFS {
+                    if hrefs > limits.hrefs {
                         return Err(Invalid);
                     }
                 }
@@ -172,8 +183,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Option<Element>, XmlError> {
                     None => root = Some(element),
                 }
             }
-            Event::Text(value) => append(&mut stack, &value.decode().map_err(|_| Invalid)?)?,
-            Event::CData(value) => append(&mut stack, &value.decode().map_err(|_| Invalid)?)?,
+            Event::Text(value) => append(&mut stack, &value.decode().map_err(|_| Invalid)?, limits.text)?,
+            Event::CData(value) => append(&mut stack, &value.decode().map_err(|_| Invalid)?, limits.text)?,
             Event::GeneralRef(value) => {
                 let resolved = if value.is_char_ref() {
                     value
@@ -190,7 +201,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Option<Element>, XmlError> {
                         _ => return Err(Invalid),
                     }
                 };
-                append(&mut stack, resolved.encode_utf8(&mut [0; 4]))?;
+                append(&mut stack, resolved.encode_utf8(&mut [0; 4]), limits.text)?;
             }
             Event::Decl(_) | Event::Comment(_) => {}
             Event::PI(_) | Event::DocType(_) => return Err(Invalid),

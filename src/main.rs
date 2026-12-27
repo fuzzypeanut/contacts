@@ -9,6 +9,7 @@ mod vcard;
 mod profile;
 mod gallery;
 mod sharing;
+mod source;
 
 use profile::Profile;
 use std::{fs, net::SocketAddr, path::Path, sync::Arc};
@@ -44,6 +45,7 @@ struct App {
     authorization: Client,
     principal: String,
     readiness: Ed25519KeyPair,
+    sources: source::Sources,
 }
 
 #[derive(Deserialize)]
@@ -417,6 +419,9 @@ async fn main() -> Result<()> {
     let certs = CertificateDer::pem_file_iter(bundle.join("tls.crt"))?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
+    let state = Arc::new(App { db, authorization, principal: config.workload_identity, readiness: readiness_key,
+        sources: source::Sources::load() });
+    tokio::spawn(source::expire(state.clone()));
     let app = Router::new()
         .route(PATH, any(contacts).layer(DefaultBodyLimit::max(320 * 1024)))
         .route(books::PATH, any(books::handle))
@@ -425,6 +430,7 @@ async fn main() -> Result<()> {
         .route(categories::PATH, axum::routing::get(categories::suggest))
         .route(bulk::PATH, axum::routing::post(bulk::handle))
         .route(exchange::IMPORT, axum::routing::post(exchange::import).layer(DefaultBodyLimit::max(1024 * 1024)))
+        .route(source::PATH, axum::routing::get(source::available).post(source::handle).layer(DefaultBodyLimit::max(16 * 1024)))
         .route(exchange::EXPORT, axum::routing::get(exchange::export))
         .route(duplicates::DUPLICATES, axum::routing::get(duplicates::list))
         .route(duplicates::MERGE, axum::routing::post(duplicates::merge))
@@ -435,7 +441,7 @@ async fn main() -> Result<()> {
         .route("/health", axum::routing::get(health))
         .route("/.well-known/fp/readiness", axum::routing::post(readiness))
         .layer(DefaultBodyLimit::max(96 * 1024))
-        .with_state(Arc::new(App { db, authorization, principal: config.workload_identity, readiness: readiness_key }));
+        .with_state(state);
     axum_server::bind_rustls(SocketAddr::from(([0,0,0,0],8080)), RustlsConfig::from_config(Arc::new(tls)))
         .serve(app.into_make_service()).await?;
     Ok(())

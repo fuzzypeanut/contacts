@@ -1280,6 +1280,181 @@ def carddav_adversarial():
     assert not responses(body) and elapsed < 10, elapsed
     print(f"PASS CardDAV adversarial parser, report and filter budgets; unindexed text-match over 25,000 contacts took {elapsed:.2f}s")
 
+def source_prepare(address):
+    """The operator inputs that point the providers' host names at tests/source_fixture.py, with its own CA."""
+    names = ("oauth2.googleapis.com", "people.googleapis.com", "login.microsoftonline.com", "graph.microsoft.com",
+             "dav.source.test", "unpinned.source.test")
+    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Source fixture", "-keyout", "source.key",
+        "-out", "source.crt", "-addext", "subjectAltName=" + ",".join("DNS:" + name for name in names),
+        "-addext", "basicConstraints=critical,CA:FALSE")
+    ca = (root/"source.crt").read_text()
+    write("contacts-migration.json", {"destinations":[
+        dict(origin="https://" + name, ca=ca, carddav=name.endswith("source.test"),
+             **({} if name.startswith("unpinned") else {"address":address})) for name in names]})
+    write("contacts-migration-oauth", {"redirectUri":"https://fp-app.localhost/apps/org-first/org.fuzzypeanut.contacts",
+        "google":{"clientId":"google-client", "clientSecret":"fixture-secret-google"},
+        "microsoft":{"clientId":"microsoft-client", "clientSecret":"fixture-secret-microsoft", "tenant":"fixture-tenant"}})
+    write("source-mode", "")
+    write("source-log", "")
+    write("source-ready", "ready")
+
+def source(expected=200, reason=None, who=actor, org="org-first", **fields):
+    answer = request("POST", path="import-source", fields=fields, who=who, org=org, expected=expected)
+    assert reason is None or answer["code"] == reason, answer
+    return answer
+
+def consent(provider, kind="granted", **options):
+    """Follow a sign-in as the browser would: the provider returns the state with a code."""
+    from urllib.parse import parse_qs, urlsplit
+    address = urlsplit(source(operation="begin", provider=provider)["authorizationUrl"])
+    sent = {key:value[0] for key, value in parse_qs(address.query).items()}
+    assert sent["code_challenge_method"] == "S256" and sent["response_type"] == "code" and "offline" not in address.query
+    assert sent["redirect_uri"].endswith("/apps/org-first/org.fuzzypeanut.contacts")
+    if provider == "google":
+        assert address.netloc == "accounts.google.com" and sent["scope"] == "https://www.googleapis.com/auth/contacts.readonly"
+    else:
+        assert address.path == "/fixture-tenant/oauth2/v2.0/authorize" and sent["scope"] == "openid https://graph.microsoft.com/Contacts.Read"
+    body = dict(operation="complete", state=sent["state"], code=f"{kind}.{sent['code_challenge']}")
+    return request("POST", path="import-source", fields=body, **options)
+
+DAV_LOGIN = dict(operation="connect", url="https://dav.source.test/", username="source-user", password="fixture-secret-password")
+
+def bring_in(page, book, expected, **choice):
+    scope = {"book":book, "format":"vcard"}
+    batch = {"text":"".join(contact["text"] for contact in page["contacts"]), "skip_duplicates":True, **choice}
+    preview = request("POST", path="import", params=scope, fields=batch)
+    result = request("POST", path="import", params=scope, fields={**batch, "confirmation":preview["confirmation"]})
+    assert result["affected"] == expected, (result, preview)
+    return preview
+
+def direct_import():
+    offered = request(path="import-source")
+    assert offered == {"google":True, "microsoft":True, "carddav":["https://dav.source.test", "https://unpinned.source.test"]}
+    book = request("POST", fields={"name":"Direct import","access":"private"}, path="books", expected=201)["id"]
+    names = lambda: sorted(item["name"] for item in request(params={"book":book})["items"])
+
+    # Google: pages, partial data, denial, cancellation, throttling, interruption and replay.
+    source(409, "IMPORT_SOURCE_EXPIRED", operation="complete", state="unknown", code="granted.x")
+    for kind in ("denied", "withheld"):
+        assert consent_error("google", kind) == "IMPORT_SOURCE_REFUSED"
+    linked = consent("google")
+    assert linked["provider"] == "google" and [f["id"] for f in linked["folders"]] == ["default"]
+    read = dict(operation="read", connection=linked["connection"], folder="default")
+    first = source(**read, page=0)
+    assert [c["name"] for c in first["contacts"]] == ["Google One", "Google Two"] and first["skipped"] == ["Google Oversized"] and first["next"]
+    source(400, **read, page=5)
+    source(400, **{**read, "folder":"other"}, page=0)
+    for person, org in ((other, "org-first"), (actor, "org-second")):
+        source(409, "IMPORT_SOURCE_EXPIRED", who=person, org=org, **read, page=0)
+        source(409, "IMPORT_SOURCE_EXPIRED", who=person, org=org, operation="close", connection=linked["connection"])
+    write("source-mode", "interrupted")
+    source(502, "IMPORT_SOURCE_FAILED", **read, page=1)
+    write("source-mode", "limited")
+    source(429, "IMPORT_SOURCE_LIMITED", **read, page=1)
+    write("source-mode", "brief")
+    second = source(**read, page=1)
+    write("source-mode", "")
+    assert [c["name"] for c in second["contacts"]] == ["Google Four"] and not second["next"]
+    assert names() == []  # reading changes nothing before the person confirms
+    bring_in({"contacts":first["contacts"][:1]}, book, 1)
+    bring_in(second, book, 1)
+    assert names() == ["Google Four", "Google One"]
+    again = consent("google")
+    page = source(operation="read", connection=again["connection"], folder="default", page=0)
+    assert page["contacts"] == first["contacts"], "the same source record keeps its identifier"
+    source(409, "IMPORT_SOURCE_EXPIRED", **read, page=0)  # one connection for each person
+    preview = bring_in(page, book, 1)
+    assert [row["existingSource"] for row in preview["rows"]] == [True, False]
+    bring_in(page, book, 0, skip_duplicates=False)
+    write("source-mode", "revoked")
+    read["connection"] = again["connection"]
+    source(409, "IMPORT_SOURCE_REFUSED", **read, page=0)
+    write("source-mode", "")
+    source(409, "IMPORT_SOURCE_EXPIRED", **read, page=0)
+    short = consent("google", "short")
+    time.sleep(2.1)
+    source(409, "IMPORT_SOURCE_EXPIRED", operation="read", connection=short["connection"], folder="default", page=0)
+    print("PASS Google import: consent, pages, partial data, refusal, throttling, interruption, expiry, isolation and replay")
+
+    # Microsoft: default and selected folders, continuation boundary, licence failure and refused consent.
+    linked = consent("microsoft")
+    assert linked["folders"] == [{"id":"default","name":"Contacts"}, {"id":"folder=1","name":"Customers"}]
+    read = dict(operation="read", connection=linked["connection"])
+    write("source-mode", "foreign")
+    source(403, "IMPORT_DESTINATION_DENIED", **read, folder="default", page=0)
+    write("source-mode", "")
+    first = source(**read, folder="default", page=0)
+    assert first["next"] and [c["name"] for c in source(**read, folder="default", page=1)["contacts"]] == ["Graph Two"]
+    chosen = source(**read, folder="folder=1", page=0)
+    assert [c["name"] for c in chosen["contacts"]] == ["Graph Customer"] and not chosen["next"]
+    bring_in(chosen, book, 1)
+    saved, = request(params={"book":book, "q":"Graph Customer"})["items"]
+    detail = request(id=saved["id"], params={"book":book})
+    assert detail["groups"] == ["Blue  category"] and detail["profile"]["addresses"][0]["value"] == "1 Main St\nSpringfield"
+    write("source-mode", "unlicensed")
+    source(409, "IMPORT_SOURCE_REFUSED", **read, folder="default", page=0)
+    write("source-mode", "")
+    from urllib.parse import parse_qs, urlsplit
+    pending = source(operation="begin", provider="microsoft")["authorizationUrl"]
+    state = parse_qs(urlsplit(pending).query)["state"][0]
+    source(409, "IMPORT_SOURCE_EXPIRED", who=other, operation="refuse", state=state)
+    assert source(operation="refuse", state=state) == {"refused":True}
+    source(409, "IMPORT_SOURCE_EXPIRED", operation="complete", state=state, code="granted.x")
+    print("PASS Microsoft import: folders, pages, continuation boundary, licence failure and refused consent")
+
+    # CardDAV: discovery, selection, foreign redirects and homes, address policy, partial data and a changed source.
+    source(409, "IMPORT_SOURCE_REFUSED", **{**DAV_LOGIN, "password":"wrong"})
+    for address in ("https://people.googleapis.com/", "https://elsewhere.test/", "http://dav.source.test/", "https://127.0.0.1/",
+                    "https://user@dav.source.test/", "https://dav.source.test:8443/"):
+        source(403, "IMPORT_DESTINATION_DENIED", **{**DAV_LOGIN, "url":address})
+    source(502, "IMPORT_SOURCE_FAILED", **{**DAV_LOGIN, "url":"https://unpinned.source.test/"})
+    for mode in ("foreign", "foreign-home"):
+        write("source-mode", mode)
+        source(403, "IMPORT_DESTINATION_DENIED", **DAV_LOGIN)
+    write("source-mode", "")
+    linked = source(**DAV_LOGIN)
+    people = "https://dav.source.test/dav/books/people/"
+    assert linked["folders"] == [{"id":people,"name":"People & friends"}, {"id":"https://dav.source.test/dav/books/empty/","name":"Empty"}]
+    read = dict(operation="read", connection=linked["connection"], page=0)
+    assert source(**read, folder="https://dav.source.test/dav/books/empty/") == {"contacts":[], "skipped":[], "next":False}
+    page = source(**read, folder=people)
+    assert sorted(c["name"] for c in page["contacts"]) == ["Dav One", "Dav Two"] and sorted(page["skipped"]) == ["broken.vcf", "gone.vcf"]
+    assert "PHOTO" not in page["contacts"][0]["text"]
+    bring_in(page, book, 2)
+    saved, = request(params={"book":book, "q":"Dav Two"})["items"]
+    request("PUT", saved["id"], dict(name="Dav Two edited here", email="", telephone=""), saved["revision"], params={"book":book})
+    write("source-mode", "changed")
+    preview = bring_in(source(**read, folder=people), book, 0)
+    write("source-mode", "")
+    assert {row["name"]:row["sourceChanged"] for row in preview["rows"]} == {"Dav One":False, "Dav Changed":True}
+    assert "Dav Two edited here" in names()
+    direct = source(**{**DAV_LOGIN, "url":people})
+    assert [f["id"] for f in direct["folders"]] == [people]
+    assert source(operation="close", connection=direct["connection"]) == {"closed":True}
+    kept = source(**DAV_LOGIN)["connection"]
+    write("source-kept", kept)
+
+    log = [json.loads(line) for line in (root/"source-log").read_text().splitlines()]
+    assert {method for host, method, path in log if not path.endswith("/token")} == {"GET", "PROPFIND", "REPORT"}
+    assert all(method == "POST" for host, method, path in log if path.endswith("/token"))
+    assert "unpinned.source.test" not in {host for host, *_ in log}, "a private DNS answer must not be used"
+    print("PASS CardDAV import: discovery, selection, redirect and address policy, partial data, changed source; no source was changed")
+
+def consent_error(provider, kind):
+    return consent(provider, kind, expected=409)["code"]
+
+def direct_import_restart():
+    # Credentials are only in memory. A restart ends the connection, and connecting again repeats nothing.
+    wait_for_contacts()
+    people = "https://dav.source.test/dav/books/people/"
+    source(409, "IMPORT_SOURCE_EXPIRED", operation="read", connection=(root/"source-kept").read_text(), folder=people, page=0)
+    book, = (row["id"] for row in request(path="books")["items"] if row["name"] == "Direct import")
+    linked = source(**DAV_LOGIN)
+    preview = bring_in(source(operation="read", connection=linked["connection"], folder=people, page=0), book, 0)
+    assert preview["knownSources"] == 2
+    print("PASS a restart drops source credentials and a repeated import adds nothing")
+
+
 if sys.argv[1] == "prepare":
     prepare()
 elif sys.argv[1] == "crud":
@@ -1302,7 +1477,9 @@ elif sys.argv[1] == "gallery":
     gallery()
 elif sys.argv[1] == "guided_import":
     guided_import()
-elif sys.argv[1] in ("legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
+elif sys.argv[1] == "source_prepare":
+    source_prepare(sys.argv[2])
+elif sys.argv[1] in ("direct_import", "direct_import_restart", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
         "carddav_options", "carddav_properties", "carddav_conditions", "carddav_preconditions", "carddav_vcard",
         "carddav_query", "carddav_copy_move", "carddav_expand", "carddav_acl", "carddav_adversarial"):
     globals()[sys.argv[1]]()

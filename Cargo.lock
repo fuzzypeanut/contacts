@@ -492,6 +492,7 @@ dependencies = [
  "icu_normalizer",
  "png",
  "quick-xml",
+ "reqwest",
  "ring",
  "rustls",
  "serde",

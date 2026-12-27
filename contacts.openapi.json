@@ -553,6 +553,189 @@
         }
       }
     },
+    "/api/v1/plugins/org.fuzzypeanut.contacts/import-source": {
+      "get": {
+        "operationId": "listImportSources",
+        "responses": {
+          "200": {
+            "description": "Direct import sources the operator configured: google and microsoft as booleans, carddav as a list of approved HTTPS origins."
+          },
+          "default": {
+            "description": "Versioned platform error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "useImportSource",
+        "description": "Read a source account once, without changing it. Pages contain vCards for importContacts, which previews, confirms and records the import. A connection belongs to one person and organization, is held only in service memory and ends after at most 30 minutes, on close, on refusal by the source or on restart.",
+        "responses": {
+          "200": {
+            "description": "begin: authorizationUrl. complete and connect: connection, provider and folders. read: contacts (name, email, telephone, text), skipped labels and next. refuse and close: a confirmation."
+          },
+          "400": {
+            "description": "INVALID_REQUEST"
+          },
+          "403": {
+            "description": "IMPORT_SOURCE_DISABLED or IMPORT_DESTINATION_DENIED"
+          },
+          "409": {
+            "description": "IMPORT_SOURCE_EXPIRED or IMPORT_SOURCE_REFUSED: connect again."
+          },
+          "429": {
+            "description": "IMPORT_SOURCE_LIMITED: the same page can be read again later."
+          },
+          "502": {
+            "description": "IMPORT_SOURCE_FAILED: the same page can be read again."
+          },
+          "default": {
+            "description": "Versioned platform error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "operation",
+                      "provider"
+                    ],
+                    "description": "Start a provider sign-in with PKCE.",
+                    "properties": {
+                      "operation": {
+                        "const": "begin"
+                      },
+                      "provider": {
+                        "enum": [
+                          "google",
+                          "microsoft"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "operation",
+                      "state",
+                      "code"
+                    ],
+                    "description": "Finish a sign-in this person started within ten minutes.",
+                    "properties": {
+                      "operation": {
+                        "const": "complete"
+                      },
+                      "state": {
+                        "type": "string"
+                      },
+                      "code": {
+                        "type": "string",
+                        "maxLength": 8192
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "operation",
+                      "state"
+                    ],
+                    "description": "Record that the provider returned an error or the person cancelled.",
+                    "properties": {
+                      "operation": {
+                        "const": "refuse"
+                      },
+                      "state": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "operation",
+                      "url",
+                      "username",
+                      "password"
+                    ],
+                    "description": "Connect to an approved CardDAV origin.",
+                    "properties": {
+                      "operation": {
+                        "const": "connect"
+                      },
+                      "url": {
+                        "type": "string",
+                        "maxLength": 2048
+                      },
+                      "username": {
+                        "type": "string",
+                        "maxLength": 254
+                      },
+                      "password": {
+                        "type": "string",
+                        "maxLength": 1024
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "operation",
+                      "connection",
+                      "folder",
+                      "page"
+                    ],
+                    "description": "Read up to 50 contacts. Pages are read in order and any page already reached can be read again.",
+                    "properties": {
+                      "operation": {
+                        "const": "read"
+                      },
+                      "connection": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "folder": {
+                        "type": "string"
+                      },
+                      "page": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "operation",
+                      "connection"
+                    ],
+                    "description": "Forget the connection.",
+                    "properties": {
+                      "operation": {
+                        "const": "close"
+                      },
+                      "connection": {
+                        "type": "string",
+                        "format": "uuid"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/plugins/org.fuzzypeanut.contacts/export": {
       "get": {
         "operationId": "exportContacts",

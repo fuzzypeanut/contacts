@@ -14,7 +14,7 @@ authorization=${FP_TEST_AUTHORIZATION_IMAGE:?Set FP_TEST_AUTHORIZATION_IMAGE, or
 contacts=${FP_TEST_CONTACTS_IMAGE:?Set FP_TEST_CONTACTS_IMAGE, or run bash tests/compat.sh}
 compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
 cleanup() {
-    docker rm -f "$project-contacts" "$project-authorization" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-contacts" "$project-source" "$project-authorization" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
@@ -73,8 +73,16 @@ SQL
     echo "PASS previous release $upgrade migrated and seeded retained books and contacts"
 fi
 migrate_contacts "$contacts"
+# Synthetic Google, Microsoft and CardDAV sources (PRD 0055). The container waits for its certificate, which needs
+# the operator inputs that pin the providers' host names to this address.
+docker run -d --name "$project-source" --network "${project}_postgres" --network-alias unpinned.source.test --user 999:999 \
+    -v "$root/client:/fixture" -v "$PWD/tests:/tests:ro" "$python" \
+    sh -c 'until [ -s /fixture/source-ready ]; do sleep 0.2; done; exec python -B /tests/source_fixture.py' >/dev/null
+fixture source_prepare "$(docker inspect "$project-source" --format "{{(index .NetworkSettings.Networks \"${project}_postgres\").IPAddress}}")"
 docker run -d --name "$project-contacts" --network "${project}_postgres" --network-alias client \
-    --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" -v "$root/client:/fixture:ro" "$contacts" >/dev/null
+    --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" -v "$root/client:/fixture:ro" \
+    -v "$root/client/contacts-migration.json:/run/fp/application/egress/contacts-migration.json:ro" \
+    -v "$root/client/contacts-migration-oauth:/run/fp/application/secrets/contacts-migration-oauth:ro" "$contacts" >/dev/null
 logs() { docker logs "$project-contacts"; docker logs "$project-authorization"; docker logs "$project-identity"; exit 1; }
 fixture crud || { docker logs "$project-contacts"; docker logs "$project-authorization"; exit 1; }
 docker restart "$project-contacts" >/dev/null
@@ -109,6 +117,23 @@ FROM contact_import i JOIN address_book b ON (i.organization,i.book_id)=(b.organ
 WHERE b.organization='org-first' AND b.name='Second migration';
 SQL
 echo 'PASS import receipts bind the editor, destination and outcome without recording rejected attempts as imports'
+fixture direct_import || logs
+docker restart "$project-contacts" >/dev/null
+fixture direct_import_restart || logs
+compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"
+    if psql -X -v ON_ERROR_STOP=1 -d fp_contacts -c "DELETE FROM contact_source_access" >/dev/null 2>&1; then exit 1; fi
+    psql -X -Atq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL' | grep -qx t
+SELECT bool_and(actor='bffffa2f-48e8-4113-9d7c-d0c24c34b64e' AND organization='org-first' AND destination ~ '^https://[a-z0-9.:]+$')
+    AND count(DISTINCT provider)=3 AND count(DISTINCT operation)=3
+    AND array_agg(DISTINCT outcome ORDER BY outcome)=ARRAY['denied','failed','limited','refused','success']
+FROM contact_source_access;
+SQL
+# No credential reaches the database or a log.
+if { docker logs "$project-contacts" 2>&1; compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
+    pg_dump --data-only fp_contacts'; } | grep -E 'fixture-secret|granted\.'; then
+    echo 'FAIL a source credential was stored or logged'; exit 1
+fi
+echo 'PASS source access is journaled by person, destination and outcome, without credentials'
 fixture merge
 fixture suggestions
 fixture carddav
