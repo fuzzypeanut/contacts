@@ -66,12 +66,9 @@ These were chosen during implementation, not by the owner. Each takes the more r
 
 ### Platform work this depends on (0066)
 
-These parts of PRD 0066 are not merged in the platform. Contacts works without them, but administrators have no page for its settings until they are.
+The administrative Gateway routes for application settings are merged ([platform PR 257](https://github.com/fuzzypeanut/fuzzypeanut/pull/257)). Still open on 2026-12-27:
 
-- Administrative Gateway routes for application settings: [platform PR 204](https://github.com/fuzzypeanut/fuzzypeanut/pull/204).
-- Server and Organization settings pages: [platform PR 207](https://github.com/fuzzypeanut/fuzzypeanut/pull/207).
-- The member diagnosis page: [platform PR 212](https://github.com/fuzzypeanut/fuzzypeanut/pull/212).
-- The number of books already shared with the organization, shown beside the setting: platform branch `codex/0066-contacts-sharing-summary`, commit `3381907`, not pushed on 2026-12-27. It reads `existingSharedBooks` from the organization settings route, which Contacts already returns. **C-2 closes when this is merged and checked against Contacts.**
+- [Platform PR 258](https://github.com/fuzzypeanut/fuzzypeanut/pull/258) adds the Server and Organization settings pages, member diagnosis and the number of books already shared with the organization, shown beside the setting. It reads `existingSharedBooks` from the organization settings route, which Contacts already returns. **C-2 closes when it is merged and checked against Contacts.** Until then administrators have no page for these settings.
 
 ## Behavior
 
