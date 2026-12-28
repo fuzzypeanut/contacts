@@ -18,7 +18,7 @@ docker run --rm --network none -v "$PWD:/contacts:ro" -v "$FP_TEST_DIST:/dist:ro
     "$python" sh -ec '
     python -B /contacts/tools/package.py keygen --key /tmp/test.key --public-key /tmp/test.pub >/dev/null
     python -B /contacts/tools/package.py package --image "ghcr.io/fuzzypeanut/contacts@$1" --frontend /dist/main.js \
-        --version 1.0.0-dev.30 --key /tmp/test.key --key-id org.fuzzypeanut.fixture-key --out /signed/package
+        --version 1.0.0-dev.31 --key /tmp/test.key --key-id org.fuzzypeanut.fixture-key --out /signed/package
     python -B /contacts/tools/package.py verify --package /signed/package --public-key /tmp/test.pub' sh "$image"
 docker run -d --name "$project-browser-fixture" --network "${project}_postgres" --user 999:999 \
     -v "$root/client:/fixture" -v "$PWD/tests:/tests:ro" -v "$root/shell:/shell:ro" \
@@ -33,7 +33,7 @@ for _ in range(60):
         time.sleep(.5)
 else:
     raise SystemExit("Browser fixture did not start")' || { docker logs "$project-browser-fixture"; exit 1; }
-for workflow in browser browser-sharing browser-settings; do
+for workflow in browser browser-sharing browser-settings browser-source; do
     docker run --rm --network "container:$project-browser-fixture" \
         -v "$PWD/tests/$workflow.mjs:/fixture-test/$workflow.mjs:ro" --entrypoint node \
         "$FP_TEST_BROWSER_IMAGE" "/fixture-test/$workflow.mjs" --isolated || {

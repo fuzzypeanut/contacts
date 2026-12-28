@@ -134,7 +134,7 @@ pub(crate) fn parse_vcard(text: &str) -> Result<Vec<Fields>,Fault> {
     Ok(parse_vcard_import(text)?.into_iter().map(|(field, _)| field).collect())
 }
 
-fn parse_vcard_import(text: &str) -> Result<Vec<(Fields, Option<String>)>, Fault> {
+pub(crate) fn parse_vcard_import(text: &str) -> Result<Vec<(Fields, Option<String>)>, Fault> {
     ical::VcardParser::new(Cursor::new(text.trim_start_matches('\u{feff}').as_bytes()))
         .take(CHUNK+1).map(|card| {
             let mut fields = Fields {name:String::new(),email:String::new(),telephone:String::new(),

@@ -85,11 +85,13 @@
         "cpuMillis": 250,
         "memoryMiB": 128
       },
+      "secretRefs": ["contacts-migration-oauth"],
+      "egressProfiles": ["contacts-migration"],
       "storage": {
         "database": true
       },
       "migration": {
-        "targetRevision": "0017",
+        "targetRevision": "0018",
         "mode": "expand"
       }
     }

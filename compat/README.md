@@ -32,7 +32,8 @@ Run `bash tests/compat.sh pinned browser` for isolated Chromium coverage. This b
 Contacts, Authorization and the browser image. A disposable test publisher signs a package and verifies it
 before Chromium loads the module. A loopback fixture supplies synthetic accounts, session, catalog,
 appearance and route delegation. The administrative Shell's settings pages get the signed declarations and
-Contacts' own answers through a stand-in for the administrative Gateway. Contacts, Authorization and PostgreSQL process the application requests.
+Contacts' own answers through a stand-in for the administrative Gateway. The direct import workflow
+(`tests/browser-source.mjs`) reads synthetic Google and CardDAV sources (`tests/source_fixture.py`). Contacts, Authorization and PostgreSQL process the application requests.
 The fixture shares a network namespace with Chromium and publishes no host ports. It does not exercise
 Registry admission, real sign-in, Gateway policy enforcement or the optional CardDAV enrollment flow.
 

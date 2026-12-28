@@ -24,7 +24,7 @@ Direct connectors require the existing platform egress and credential boundaries
 
 The shared file import path checks duplicate names, primary emails and repeated vCard UIDs within the pending batch. The `guided_import` service test in `tests/crud.py` covers previews under both duplicate policies, changed-source replay after a local edit, destination isolation and a revoked editor's confirmation and retry. These checks exercise the existing file path only.
 
-Direct imports are unimplemented. The file workflow shipped in Contacts `1.0.0-dev.19`. This follow-up leaves the existing CardDAV server interoperability and mandatory protocol qualification in place. [PRD 0005 evidence gates](../Done/0005-2-contacts-carddav.md#remaining-carddav-work-by-gate)
+The file workflow shipped in Contacts `1.0.0-dev.19`. This follow-up leaves the existing CardDAV server interoperability and mandatory protocol qualification in place. [PRD 0005 evidence gates](../Done/0005-2-contacts-carddav.md#remaining-carddav-work-by-gate)
 
 ### Shared import increment — changed sources
 
@@ -36,6 +36,65 @@ Direct imports are unimplemented. The file workflow shipped in Contacts `1.0.0-d
 
 The comparison covers normalized vCard import fields, including profile fields outside the preview. No original card or additional contact copy is stored. Provider registration and live connector qualification remain open.
 
-On 2026-12-26 and again on 2026-12-27 with version `1.0.0-dev.29`, `bash tests/compat.sh pinned service` passed with platform `0fc29724d05916240c402831aeb5febcc52110dc`. It covered the retained-data upgrade, mapped input changes, local edits, repeated IDs, and CardDAV rename and cross-book transfer. A rename preserves the comparison and moving to a different book clears it with the source UID. The browser fixture passed the pinned Node syntax check.
+On 2026-12-26 and again on 2026-12-27 with version `1.0.0-dev.29`, `bash tests/compat.sh pinned service` passed with platform `0fc29724d05916240c402831aeb5febcc52110dc`. It covered the retained-data upgrade, mapped input changes, local edits, repeated IDs, and CardDAV rename and cross-book transfer. A rename preserves the comparison and moving to a different book clears it with the source UID. The browser fixture passed the pinned Node syntax check. The signed Shell browser suite and Registry install have not run.
 
 With the settings work of PRD 0069 on the same branch, the integrated service suite also passed on platform `4d7febda3425cd5e24d0e1f4605308411d69214f` with migrations 0015 through 0017. Chromium in the isolated Shell verified CSV mapping, the changed-source warning on a repeated vCard UID and export. The package was signed locally with a disposable publisher. Registry installation and live sign-in remain open.
+
+### Direct imports
+
+`src/source.rs` implements all three direct imports, tested only against `tests/source_fixture.py`, a local HTTPS server that follows the published reply formats under the providers' real host names. No real provider was contacted. The [migration guide](../../migration.md#direct-imports) documents the behavior, limits and operator inputs. A source page becomes vCards for the existing import, so preview, confirmation, duplicate handling, access checks, source identifiers and receipts are the same code.
+
+| Requirement | Evidence with synthetic sources (`direct_import` in tests/crud.py, unit tests in src/source.rs) | Open |
+|---|---|---|
+| Google People API | PKCE sign-in, read-only scope, two pages, selected contacts, refused and withheld consent, throttling, interrupted page, retry without duplicates | Real OAuth client, consent and account |
+| Microsoft Graph | Default and selected folder, pagination, refused consent, continuation to a foreign origin denied | Entra registration and real accounts |
+| Remote CardDAV | Discovery, book selection, list and multiget, foreign redirect and home denied, private DNS answer denied, wrong password, cut listings, 1,500 contacts from Contacts' own server | A real HTTPS CardDAV server |
+| Safe, explicit migration | No write before confirmation, repeated import adds nothing, changed source flagged without touching a local edit, identifiers scoped to provider, account, record and destination book; the source saw only reads | Real sources |
+| Failures, isolation and operations | Licence refusal, expired and revoked credentials, partial data, isolation between people and organizations, restart, access journal, no credential in the database or logs | Hosted Compose and Helm results, import through an installed platform, verified compatibility list |
+
+On 2026-12-27, at commit `a42c6c4` with version `1.0.0-dev.31` on AMD64, `bash tests/compat.sh pinned service` passed. This commit includes the fixes from an independent review and its follow-up. `bash tests/scaffold.sh HEAD` passed at `29c1700`. At the earlier commit `95aed08`, `bash tools/licenses.sh` passed, and `tests/source-browser.mjs` passed in Chromium against the built module with a stubbed Shell context: selection, paging, retry, sign-in return, refusal and a narrow screen. The dependencies and web files have not changed since. At that point the signed Shell browser suites, Registry installation and Helm had not run with the direct imports.
+
+On 2026-12-28, with the settings of PRD 0069 merged in, both operator inputs declared and the platform pinned at `737a55d2c72b38569c6296bdb7b89c7b46520be1`, `bash tests/compat.sh pinned service` and `bash tests/compat.sh pinned browser` passed on AMD64. `tests/browser-source.mjs` runs the signed module in the real Shell frontend against the real Contacts service: a CardDAV source and a Google sign-in, both synthetic, with refusal, two pages and a repeated import. The browser suite found that the Manage Contacts panel closed whenever the page updated, and the panel now keeps its state. The service run came before that change, which touches only `web/Contacts.svelte`. Installation through the Registry runs in hosted CI (`tests/install.sh`), where an administrator enters the OAuth input in the install dialog, and the Compose and Helm access commands in platform PR 268.
+
+The hosted Compose upgrade of that PR passed on 2026-12-28: the approval of the new inputs, access on and off, restart, restore and rollback. Its Helm run found that the cluster's admission policy refused the import network policy, so access could not be switched on there. Commit `5d52606` fixes the chart. The platform changes after `737a55d` touch only the chart, installer tests and their workflow, so the results above still apply to the new pin. The hosted Helm result for the fix is open.
+
+An independent review on 2026-12-28 found two defects, both fixed:
+
+- **Silent loss.** A card the server failed to describe, a path with another percent-encoding, and a listing cut short with 507 were dropped without a word. Contacts' own server cuts a listing after 1,000 cards. Paths are now compared in one spelling, every unusable entry is reported, and a cut listing is read again with `sync-collection`. If that is not possible the read fails with `IMPORT_SOURCE_INCOMPLETE`. `direct_import_complete` in tests/crud.py imports 1,500 contacts from Contacts' own server. The limit stays 10,000 cards for one book.
+- **Memory.** Six small nested replies at once ended the service at the package's 128 MiB. A multistatus reply is now read one response at a time, a provider's JSON one record at a time, only one reply is parsed at any moment, and all listings held between requests share 20 MiB. The service suite runs Contacts with 128 MiB and sends six hostile or very large replies at once.
+
+The same parser reads requests to Contacts' own CardDAV server, where the limits are smaller and the database pool of 8 bounds how many requests are held. 48 hostile requests at once did not end the service, before or after this change. A request may now have at most 2,000 attributes. With these fixes and platform `8250f10bafd58a64722a66952474b5c44505719a`, `bash tests/compat.sh pinned service` and `pinned browser` passed on AMD64 on 2026-12-28.
+
+Provisional decisions, 2026-12-27, each the restrictive choice:
+
+- Credentials stay in service memory for at most 30 minutes, one connection for each person, with no refresh token. A restart means connecting again.
+- Operators list every origin. A private address must be pinned explicitly.
+- A CardDAV account must stay on one origin.
+- One person has one source operation at a time and the service at most six. An operation ends after 45 seconds.
+- Each use of a source is recorded before the source is contacted, and its outcome after. A use without an outcome was interrupted.
+- A contact that does not fit Contacts' limits is reported and left out, never shortened.
+
+#### Platform work
+
+[Platform PR 268](https://github.com/fuzzypeanut/fuzzypeanut/pull/268) delivers the operator inputs. `compat/suite.json` pins its head, `8250f10bafd58a64722a66952474b5c44505719a`, so it must merge before this change does. Contacts declares both inputs in `plugin.json` and `package.py`:
+
+| Item | Value |
+|---|---|
+| Egress profile | `contacts-migration`, delivered as `egress.contacts-migration.json`; default document `{"destinations": []}` |
+| Secret reference | `contacts-migration-oauth`, source `operator`, delivered as `secret.contacts-migration-oauth`; default value `{}` |
+| Formats | [Operator inputs](../../migration.md#operator-inputs) |
+
+- `suite.sh contacts-migration FILE` checks and stores the approved sources and OAuth clients. Its rules are at least as strict as `Sources::configured` and `Sources::admit` in `src/source.rs`.
+- `suite.sh contacts-migration-access on|off` opens or closes the network path on Compose and Helm. It is off by default.
+- An installed Contacts was approved without these inputs. `suite.sh update` stops before it retires anything and prints the command that approves exactly the new inputs. This is provisional until the owner decides.
+
+One Shell limit affects Microsoft: the Shell opens an application address of at most 1800 characters, and a longer authorization code would not reach Contacts. Check this with a real Entra account.
+
+#### Owner checks still open
+
+These need accounts and registrations that only the owner can provide. The PRD stays in `Todo` until they are done.
+
+1. A Google OAuth client with the People API and the read-only Contacts scope, and a real account with more than 50 contacts.
+2. A Microsoft Entra registration with delegated `Contacts.Read`, and a real account with contacts in the default folder and one other folder.
+3. A real HTTPS CardDAV server and an app password.
+4. The list of verified accounts and servers in the migration guide, from the results of 1 to 3.

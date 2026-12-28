@@ -81,7 +81,10 @@
   let appliedSearch = $state('')
   let groupFilter = $state<string[]>([])
   let labelFilter = $state<string[]>([])
-  let mobileNav = $state(false)
+  // A source account's sign-in returns here. Show the import dialog, which is inside the navigation.
+  const importReturn = new URLSearchParams(window.location.search).has('state')
+  let mobileNav = $state(importReturn)
+  let managing = $state(importReturn)
   let appliedFilters = $state('')
   let selecting = $state(false)
   let selection = $state<{id:string;revision:number}[]>([])
@@ -472,7 +475,7 @@
         {#if readOnly}<p class="fp-subtle">View-only shared book</p>{/if}
         <TagPicker label="Groups" values={groupFilter} onchange={value => groupFilter=value} suggest={suggestGroups}/>
         <TagPicker label="Labels" values={labelFilter} onchange={value => labelFilter=value} suggest={suggestLabels}/>
-        <details class="management">
+        <details class="management" bind:open={managing}>
           <summary>Manage Contacts</summary>
           <div>
             {#if settings}
