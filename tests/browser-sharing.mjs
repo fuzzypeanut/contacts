@@ -86,6 +86,7 @@ try {
   await manage(recipient.page)
   assert.equal(await recipient.page.getByRole('button', {name:'Share address book'}).count(), 0)
   assert.equal(await recipient.page.getByRole('button', {name:'Delete address book'}).count(), 0)
+  await recipient.page.getByText('Administrators with diagnostic access can see whether you chose an address book, but not which one.', {exact:true}).waitFor()
   await recipient.page.getByLabel('Address book for new contacts').selectOption({label:book})
   await recipient.page.getByText('Address book preference saved.').waitFor()
   await bookSelect(recipient.page).selectOption('')

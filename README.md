@@ -14,7 +14,7 @@ This repository owns Contacts for [FuzzyPeanut](https://github.com/fuzzypeanut/f
 
 ## Address book settings
 
-Choose **Manage Contacts → Address book for new contacts** to set a preferred writable destination. **Current address book** clears it. If the preferred book disappears or becomes read-only, opening a new contact switches to the personal book and displays a notice.
+Choose **Manage Contacts → Address book for new contacts** to set a preferred writable destination. **Current address book** clears it. If the preferred book disappears or becomes read-only, opening a new contact switches to the personal book and displays a notice. An administrator who may diagnose settings can see whether you chose a book, but not which one.
 
 Organization-wide sharing is allowed by default. A server lock takes precedence over the stored organization choice. Disabling sharing blocks new organization-wide grants and view-to-edit upgrades. A refused change returns `ORGANIZATION_SHARING_OFF`. Existing sharing, renames, reductions and named grants remain available.
 

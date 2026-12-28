@@ -213,9 +213,14 @@ try {
   const defaults = shell.getByRole('region', {name: 'Workspace application defaults', exact: true})
     .getByRole('button', {name: `${plugin.name} defaults`, exact: true})
   for (let attempt = 1; ; attempt++) {
+    // A failed call, a refusal and a check that was too slow all leave the button out, so show what the page read.
+    const listing = shell.waitForResponse(response => new URL(response.url()).pathname
+      === '/api/v1/admin/application-settings/organization', {timeout: 10_000})
+      .then(async response => `${response.status()} ${await response.text()}`).catch(error => `no answer: ${error.message}`)
     await nav.getByRole('button', {name: 'Server settings', exact: true}).click()
     // The Gateway learns about the new application shortly after activation.
     if (await defaults.waitFor({timeout: 10_000}).then(() => true, () => false)) break
+    console.log(`Attempt ${attempt}: the Server settings page does not list Contacts. It read ${await listing}`)
     assert.ok(attempt < 6, 'the Server settings page does not list Contacts')
     await nav.getByRole('button', {name: 'Overview', exact: true}).click()
   }

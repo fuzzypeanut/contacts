@@ -431,7 +431,11 @@ def settings_admin():
     retained = create("view")
     private = create("private")
     off = change(False)
+    saved = time.monotonic()
     assert admin(server, off)["revision"] == 1
+    create("edit", 403)
+    assert effective() == {"value":False,"source":"server","locked":False}
+    assert time.monotonic() - saved <= 5
     assert admin(server, change(True), 409) == {"code":"STALE_REVISION"}
     request("PUT", path=server, fields=off, expected=403)
     create("edit", 403)
@@ -513,8 +517,12 @@ def personal_book():
     save({**choose,"values":{setting:False}}, 400)
     share(target, 0, granteeId=editor, role="edit")
     chosen = {"revision":1,"values":{setting:target}}
-    assert save(choose) == chosen and request(path=personal, who=editor) == chosen
+    saved = time.monotonic()
+    assert save(choose) == chosen
     assert effective() == {"value":target, "source":"personal"}
+    assert time.monotonic() - saved <= 5
+    print("PASS saved server and personal settings apply to the next requests within five seconds")
+    assert request(path=personal, who=editor) == chosen
     assert request(path=personal) == empty
     assert request(path=personal, who=editor, org="org-second") == empty
     assert save(write(None), 409) == {"code":"STALE_REVISION"}
