@@ -139,8 +139,7 @@ class Source(BaseHTTPRequestHandler):
         mode = (ROOT / "source-mode").read_text()
         with (ROOT / "source-log").open("a") as log:
             log.write(json.dumps([host, self.command, url.path]) + "\n")
-        if mode == "slow":
-            time.sleep(3)
+        time.sleep({"slow": 3, "waiting": 7}.get(mode, 0))
         query = {key: value[0] for key, value in parse_qs(url.query).items()}
         if self.command == "POST" and (host, url.path) in (("oauth2.googleapis.com", "/token"),
                 ("login.microsoftonline.com", "/fixture-tenant/oauth2/v2.0/token")):
@@ -205,6 +204,11 @@ class Source(BaseHTTPRequestHandler):
             return self.reply(*ourselves(self.command, path, body, self.headers["Depth"]), "application/xml; charset=utf-8")
         if path.startswith(("/dav/odd/", "/dav/cut/", "/dav/stuck/", "/dav/bomb/")):
             return self.unusual(path, body)
+        if self.command == "PROPFIND" and path in ("/dav/wide/", "/dav/wide/home/"):
+            # As many books, with as long addresses, as a connection may have.
+            if path == "/dav/wide/":
+                return xml((path, f"<d:resourcetype/><c:addressbook-home-set><d:href>{path}home/</d:href></c:addressbook-home-set>"))
+            return xml(*((f"{path}{i}-{'x' * 8000}/", BOOK.format(i)) for i in range(200)))
         if self.command == "PROPFIND" and path == "/dav/cut-home/":
             return xml((path, f"<d:resourcetype/><c:addressbook-home-set><d:href>{path}home/</d:href></c:addressbook-home-set>"))
         if self.command == "PROPFIND" and path == "/dav/cut-home/home/":

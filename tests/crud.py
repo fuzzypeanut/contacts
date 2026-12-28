@@ -1,12 +1,14 @@
 """Use a disposable real Authorization service and PostgreSQL with synthetic actor proofs."""
 import base64
 import json
+from contextlib import closing
+from http.client import HTTPSConnection
 from pathlib import Path
 import ssl
 import subprocess
 import sys
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -734,12 +736,15 @@ def device(method, path, data=None, expected=207, who=actor, books=("personal",)
         headers.setdefault("Content-Type", "text/vcard; charset=utf-8")
     if isinstance(data, str):
         data = data.encode()
-    try:
-        response = urlopen(Request(url.rsplit("/",1)[0] + "/dav/" + path, method=method,
-            data=data, headers=headers), context=tls, timeout=timeout)
-    except HTTPError as error:
-        response = error
-    with response:
+    if data is not None:
+        headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+    address = urlsplit(url.rsplit("/",1)[0] + "/dav/" + path)
+    with closing(HTTPSConnection(address.netloc, context=tls, timeout=timeout)) as connection:
+        try:
+            connection.request(method, address.path + (f"?{address.query}" if address.query else ""), data, {"Connection":"close", **headers})
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+            pass  # A refused upload is answered before all of it was sent. The answer is still there to read.
+        response = connection.getresponse()
         body = response.read()
         assert response.code in (expected if isinstance(expected, tuple) else (expected,)), (method, path, response.code, expected, body[:300])
         return response.headers, body
@@ -1606,7 +1611,7 @@ def direct_import():
     with ThreadPoolExecutor(1) as pool:
         slow = pool.submit(source, **read, folder=people)
         time.sleep(1)
-        source(429, "IMPORT_SOURCE_LIMITED", **read, folder=people)
+        source(429, "IMPORT_SOURCE_BUSY", **read, folder=people)
         for person in (actor, other):
             source(who=person, operation="begin", provider="google")
         write("source-mode", "")
@@ -1680,17 +1685,20 @@ def direct_import_complete():
     source(502, "IMPORT_SOURCE_INCOMPLETE", operation="read", connection=linked["connection"], folder=linked["folders"][0]["id"], page=0, timeout=50)
     print("PASS CardDAV import of 1500 contacts from Contacts' own server is complete, and a book over the limit is refused")
 
-    people = (actor, other, editor, viewer, member, twin_one)
-    def attack(who, address, expected, reason):
-        linked = source(who=who, timeout=50, **{**DAV_LOGIN, "url":address})
-        return source(expected, reason, who=who, timeout=50, operation="read", connection=linked["connection"], folder=address, page=0)
+    # Two people in each of three organizations use every operation the service has. One person can use only one.
+    people = [(viewer, "org-first"), (member, "org-first"), (editor, "org-second"), (foreign, "org-second"),
+              (actor, "org-legacy"), (other, "org-legacy")]
+    def attack(person, address, expected, reason):
+        who, org = person
+        linked = source(who=who, org=org, timeout=50, **{**DAV_LOGIN, "url":address})
+        return source(expected, reason, who=who, org=org, timeout=50, operation="read", connection=linked["connection"], folder=address, page=0)
     for kind in ("nested", "flat", "attributes"):
         with ThreadPoolExecutor(len(people)) as pool:
-            for result in [pool.submit(attack, who, f"{site}bomb/{kind}/", 502, "IMPORT_SOURCE_INCOMPLETE") for who in people]:
+            for result in [pool.submit(attack, person, f"{site}bomb/{kind}/", 502, "IMPORT_SOURCE_INCOMPLETE") for person in people]:
                 result.result()
     # The largest valid listings at once. The multiget then fails, so only listing and memory matter here.
     with ThreadPoolExecutor(len(people)) as pool:
-        for result in [pool.submit(attack, who, f"{site}bomb/cards/", 502, "IMPORT_SOURCE_FAILED") for who in people]:
+        for result in [pool.submit(attack, person, f"{site}bomb/cards/", 502, "IMPORT_SOURCE_FAILED") for person in people]:
             result.result()
     linked = consent("google")
     write("source-mode", "bomb")
@@ -1698,6 +1706,43 @@ def direct_import_complete():
     write("source-mode", "")
     assert answer == {"contacts":[], "skipped":["Unnamed (too large)"], "next":False}, answer
     print("PASS six people reading hostile or very large replies at once leave Contacts running in 128 MiB")
+
+def direct_import_fair():
+    """One organization cannot use up the operations or the memory that direct imports share."""
+    from concurrent.futures import ThreadPoolExecutor
+    wait_for_contacts()
+    site = "https://dav.source.test/dav/"
+    people = dict(DAV_LOGIN, url=site + "books/people/")
+    crowd = (actor, other, editor, viewer, member, twin_one)
+    write("source-mode", "waiting")
+    with ThreadPoolExecutor(2) as pool:
+        slow = [pool.submit(source, who=who, timeout=20, **people) for who in crowd[:2]]
+        time.sleep(1)
+        write("source-mode", "")
+        for who in crowd[2:]:
+            source(429, "IMPORT_SOURCE_BUSY", who=who, **people)
+        # Belonging to several organizations gives nobody a second operation.
+        source(429, "IMPORT_SOURCE_BUSY", who=actor, org="org-second", **people)
+        for who in (editor, foreign):
+            assert source(who=who, org="org-second", **people)["folders"]
+        assert not any(result.done() for result in slow), "the other organization did not have to wait"
+        for result in slow:
+            assert result.result()["folders"]
+    assert source(who=editor, **people)["folders"], "the operations are free again"
+
+    def list_large(who, org, expected, reason):
+        linked = source(who=who, org=org, timeout=50, **{**DAV_LOGIN, "url":site + "bomb/cards/"})["connection"]
+        source(expected, reason, who=who, org=org, timeout=50, operation="read", connection=linked, folder=site + "bomb/cards/", page=0)
+        return linked
+    # The listing of this source is held. Only its cards cannot be read.
+    first = [list_large(who, "org-first", 502, "IMPORT_SOURCE_FAILED") for who in crowd[:2]]
+    list_large(editor, "org-first", 429, "IMPORT_SOURCE_BUSY")
+    source(429, "IMPORT_SOURCE_BUSY", who=viewer, timeout=50, **{**DAV_LOGIN, "url":site + "wide/"})
+    for who in (actor, other):
+        list_large(who, "org-second", 502, "IMPORT_SOURCE_FAILED")
+    source(who=actor, operation="close", connection=first[0])
+    list_large(editor, "org-first", 502, "IMPORT_SOURCE_FAILED")
+    print("PASS one organization with slow sources and large listings leaves operations and memory for another")
 
 def carddav_hostile():
     """The parser of the direct imports also reads requests to Contacts' own CardDAV server."""
@@ -1761,7 +1806,7 @@ elif sys.argv[1] == "guided_import":
     guided_import()
 elif sys.argv[1] == "source_prepare":
     source_prepare(*sys.argv[2:])
-elif sys.argv[1] in ("settings_admin", "personal_book", "direct_import", "direct_import_restart", "direct_import_complete", "carddav_hostile", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
+elif sys.argv[1] in ("settings_admin", "personal_book", "direct_import", "direct_import_restart", "direct_import_complete", "direct_import_fair", "carddav_hostile", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
         "carddav_options", "carddav_properties", "carddav_conditions", "carddav_preconditions", "carddav_vcard",
         "carddav_query", "carddav_copy_move", "carddav_expand", "carddav_acl", "carddav_adversarial"):
     globals()[sys.argv[1]]()

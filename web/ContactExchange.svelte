@@ -83,6 +83,7 @@
     IMPORT_SOURCE_EXPIRED:'The connection has ended. Connect again. Contacts you already imported will not be repeated.',
     IMPORT_SOURCE_REFUSED:'The source refused access. Check your account and permission, then connect again.',
     IMPORT_SOURCE_LIMITED:'The source is busy. Wait a moment, then try again.',
+    IMPORT_SOURCE_BUSY:'Contacts is busy with other imports. Try again in a few minutes.',
     IMPORT_SOURCE_INCOMPLETE:'This address book is too large, or its server did not list all of it. Nothing was read. Export it to a file instead.',
   }
   function disconnect() {

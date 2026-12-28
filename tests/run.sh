@@ -193,10 +193,24 @@ INSERT INTO contact (organization,actor,id,name,email,telephone,book_id)
 SELECT 'org-second','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',gen_random_uuid(),'Large '||lpad(i::text,4,'0'),
     'large'||i||'@example.invalid','','10000000-0000-4000-8000-00000000000a' FROM generate_series(1,1500) i;
 SQL
+contacts_alive() {
+    [[ "$(docker inspect "$project-contacts" --format '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}')" == "true false 0" ]] || logs
+    docker stats --no-stream --format 'Contacts holds {{.MemUsage}} after these imports' "$project-contacts"
+}
 fixture direct_import_complete || logs
+contacts_alive
+# Without the connections and listings of the tests above.
+docker restart "$project-contacts" >/dev/null
+fixture direct_import_fair || logs
+# A connection refused because the organization holds too much is recorded as limited, not as a success.
+compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"
+    psql -X -Atq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL' | grep -qx limited
+SELECT outcome FROM contact_source_access a JOIN contact_source_outcome o ON (o.organization,o.actor,o.access_id)=(a.organization,a.actor,a.id)
+WHERE a.organization='org-first' AND a.actor='5b0a6f8e-1c2d-4e3f-8a9b-0c1d2e3f4a52' AND a.operation='connect';
+SQL
+echo 'PASS a connection refused as busy is recorded as limited'
 fixture carddav_hostile || logs
-[[ "$(docker inspect "$project-contacts" --format '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}')" == "true false 0" ]] || logs
-docker stats --no-stream --format 'Contacts holds {{.MemUsage}} after these imports' "$project-contacts"
+contacts_alive
 
 # PRD 0017 named address-book sharing.
 fixture sharing_manage || logs
