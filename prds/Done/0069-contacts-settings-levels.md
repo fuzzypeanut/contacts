@@ -66,7 +66,7 @@ These were chosen during implementation, not by the owner. Each takes the more r
 
 ### Platform work this depended on (0066)
 
-The administrative Gateway routes ([platform PR 257](https://github.com/fuzzypeanut/fuzzypeanut/pull/257)), the Server, Organization and Member settings pages with the shared-book count ([PR 258](https://github.com/fuzzypeanut/fuzzypeanut/pull/258)) and the built-in default rule ([PR 261](https://github.com/fuzzypeanut/fuzzypeanut/pull/261)) are merged. `compat/suite.json` pins platform `86a06ec2c400fe5d27645208909320ab81c4a02c`, which contains all three.
+The administrative Gateway routes ([platform PR 257](https://github.com/fuzzypeanut/fuzzypeanut/pull/257)), the Server, Organization and Member settings pages with the shared-book count ([PR 258](https://github.com/fuzzypeanut/fuzzypeanut/pull/258)) and the built-in default rule ([PR 261](https://github.com/fuzzypeanut/fuzzypeanut/pull/261)) are merged. This PRD was verified against platform `86a06ec2c400fe5d27645208909320ab81c4a02c`, which contains all three. So does every later pin in `compat/suite.json`.
 
 ## Behavior
 
