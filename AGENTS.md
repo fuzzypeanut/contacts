@@ -22,11 +22,11 @@ SPECIFICATION.md and docs/security.md before changing behavior. They bind this r
   `bash tests/compat.sh`, `bash tools/licenses.sh`. Never claim a check passed that you did not run.
 - Every compatibility bug becomes a regression test under `tests/compat/`, and its counterpart in each
   other repository involved (`compat/README.md`).
-- Releases (README, "Releasing"; skill `release`): `plugin.json` is the release manifest and must declare exactly
+- Releases (README, "Releasing"): `plugin.json` is the release manifest and must declare exactly
   what the owner-dev `package.py` builds (`tests/manifest.sh`). `tools/release.sh` holds every release step; the
   Release workflow runs it as a dry run with test-only keys on every change and installs the result on the pinned
-  platform through its sources path (`tests/install.sh`, CI only). Nothing is published, tagged or signed with a
-  real key before the beta (PRD 0052 D-3). The binary embeds its dependency list (`cargo auditable`) so Trivy scans
+  platform through its sources path (`tests/install.sh`, CI only). This repository publishes nothing; the
+  platform does (platform PRD 0095, R-1). The binary embeds its dependency list (`cargo auditable`) so Trivy scans
   its Rust crates. Only an owner-approved, expiring finding goes in
   `tools/trivy-exceptions.txt`.
 - Sign off every commit (`git commit -s`). Apache-2.0; keep `THIRD_PARTY_LICENSES.md` current. Never commit
