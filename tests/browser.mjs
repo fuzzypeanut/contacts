@@ -126,7 +126,10 @@ try {
   await page.getByRole('button',{name:'Save contact',exact:true}).click()
   await page.getByRole('heading',{name:'Contacts Browser Fixture',exact:true}).waitFor()
   await page.getByRole('region',{name:'Contact details'}).getByText('fixture@example.invalid',{exact:true}).waitFor()
-  await page.getByRole("button",{name:"Contacts Browser Fixture",exact:true}).waitFor()
+  // The visible second line of a row is its description, so that the name stays what a voice user says (WCAG 2.5.3).
+  const row = page.getByRole("button",{name:"Contacts Browser Fixture",exact:true})
+  await row.waitFor()
+  assert.equal(await row.evaluate(el => document.getElementById(el.getAttribute('aria-describedby'))?.textContent),'fixture@example.invalid')
   if (evidence) await page.screenshot({path:`${evidence}/contacts-desktop.png`})
   await page.getByLabel('Contact photo',{exact:true}).waitFor()
   await page.getByText('Volunteer Coordinator',{exact:true}).waitFor()
