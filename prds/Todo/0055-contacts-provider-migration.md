@@ -1,5 +1,7 @@
 # Follow-up PRD — Direct Contacts migration
 
+Status: **Open.** All three direct imports are implemented and tested with synthetic sources. Two things are missing: [an import on an installed platform](#still-open), which needs no owner, and [the checks with real accounts](#owner-checks-still-open), which only the owner can do.
+
 The owner froze Contacts feature expansion at `1.0.0-dev.19` for PRD 0005 and assigned direct Google People API, Microsoft Graph and remote CardDAV imports to this follow-up. The deployed file wizard remains the baseline. [Owner usability and migration scope](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/prd-dependencies.md#contacts-owner-usability-and-migration-review)
 
 ## Feature freeze
@@ -44,19 +46,19 @@ With the settings work of PRD 0069 on the same branch, the integrated service su
 
 `src/source.rs` implements all three direct imports, tested only against `tests/source_fixture.py`, a local HTTPS server that follows the published reply formats under the providers' real host names. No real provider was contacted. The [migration guide](../../migration.md#direct-imports) documents the behavior, limits and operator inputs. A source page becomes vCards for the existing import, so preview, confirmation, duplicate handling, access checks, source identifiers and receipts are the same code.
 
-| Requirement | Evidence with synthetic sources (`direct_import` in tests/crud.py, unit tests in src/source.rs) | Open |
+| Requirement | Evidence with synthetic sources (the `direct_import` tests in tests/crud.py, unit tests in src/source.rs) | Open |
 |---|---|---|
 | Google People API | PKCE sign-in, read-only scope, two pages, selected contacts, refused and withheld consent, throttling, interrupted page, retry without duplicates | Real OAuth client, consent and account |
 | Microsoft Graph | Default and selected folder, pagination, refused consent, continuation to a foreign origin denied | Entra registration and real accounts |
 | Remote CardDAV | Discovery, book selection, list and multiget, foreign redirect and home denied, private DNS answer denied, wrong password, cut listings, 1,500 contacts from Contacts' own server | A real HTTPS CardDAV server |
 | Safe, explicit migration | No write before confirmation, repeated import adds nothing, changed source flagged without touching a local edit, identifiers scoped to provider, account, record and destination book; the source saw only reads | Real sources |
-| Failures, isolation and operations | Licence refusal, expired and revoked credentials, partial data, isolation between people and organizations, restart, access journal, no credential in the database or logs | Hosted Compose and Helm results, import through an installed platform, verified compatibility list |
+| Failures, isolation and operations | Licence refusal, expired and revoked credentials, interrupted pages, partial data, isolation between people and organizations, restart, access journal, no credential in the database or logs. On installed platforms, Compose and Helm: approval of the new inputs, network access on and off, restart, restore and rollback | An import, and its safe replay, on an installed platform with Compose and Helm; verified compatibility list |
 
 On 2026-12-27, at commit `a42c6c4` with version `1.0.0-dev.31` on AMD64, `bash tests/compat.sh pinned service` passed. This commit includes the fixes from an independent review and its follow-up. `bash tests/scaffold.sh HEAD` passed at `29c1700`. At the earlier commit `95aed08`, `bash tools/licenses.sh` passed, and `tests/source-browser.mjs` passed in Chromium against the built module with a stubbed Shell context: selection, paging, retry, sign-in return, refusal and a narrow screen. The dependencies and web files have not changed since. At that point the signed Shell browser suites, Registry installation and Helm had not run with the direct imports.
 
 On 2026-12-28, with the settings of PRD 0069 merged in, both operator inputs declared and the platform pinned at `737a55d2c72b38569c6296bdb7b89c7b46520be1`, `bash tests/compat.sh pinned service` and `bash tests/compat.sh pinned browser` passed on AMD64. `tests/browser-source.mjs` runs the signed module in the real Shell frontend against the real Contacts service: a CardDAV source and a Google sign-in, both synthetic, with refusal, two pages and a repeated import. The browser suite found that the Manage Contacts panel closed whenever the page updated, and the panel now keeps its state. The service run came before that change, which touches only `web/Contacts.svelte`. Installation through the Registry runs in hosted CI (`tests/install.sh`), where an administrator enters the OAuth input in the install dialog, and the Compose and Helm access commands in platform PR 268.
 
-The hosted Compose upgrade of that PR passed on 2026-12-28: the approval of the new inputs, access on and off, restart, restore and rollback. Its Helm run found that the cluster's admission policy refused the import network policy, so access could not be switched on there. Commit `5d52606` fixes the chart. The platform changes after `737a55d` touch only the chart, installer tests and their workflow, so the results above still apply to the new pin. The hosted Helm result for the fix is open.
+The hosted Compose upgrade of that PR passed on 2026-12-28: the approval of the new inputs, access on and off, restart, restore and rollback. Its Helm run found that the cluster's admission policy refused the import network policy, so access could not be switched on there. Commit `5d52606` fixes the chart. The platform changes after `737a55d` touch only the chart, installer tests and their workflow, so the results above still apply to the new pin. With the fix, the hosted Helm and Compose jobs of PR 268 passed at `8250f10` on 2026-12-28.
 
 An independent review on 2026-12-28 found two defects, both fixed:
 
@@ -76,7 +78,7 @@ Provisional decisions, 2026-12-27, each the restrictive choice:
 
 #### Platform work
 
-[Platform PR 268](https://github.com/fuzzypeanut/fuzzypeanut/pull/268) delivers the operator inputs. `compat/suite.json` pins its head, `8250f10bafd58a64722a66952474b5c44505719a`, so it must merge before this change does. Contacts declares both inputs in `plugin.json` and `package.py`:
+[Platform PR 268](https://github.com/fuzzypeanut/fuzzypeanut/pull/268) delivers the operator inputs. It merged on 2026-12-28. `compat/suite.json` pins its head, `8250f10bafd58a64722a66952474b5c44505719a`. Contacts declares both inputs in `plugin.json` and `package.py`:
 
 | Item | Value |
 |---|---|
@@ -89,6 +91,18 @@ Provisional decisions, 2026-12-27, each the restrictive choice:
 - An installed Contacts was approved without these inputs. `suite.sh update` stops before it retires anything and prints the command that approves exactly the new inputs. This is provisional until the owner decides.
 
 One Shell limit affects Microsoft: the Shell opens an application address of at most 1800 characters, and a longer authorization code would not reach Contacts. Check this with a real Entra account.
+
+#### Hosted results
+
+All on 2026-12-28, Linux AMD64:
+
+- [Contacts PR 19](https://github.com/fuzzypeanut/contacts/pull/19) with the direct imports, at `4c4758c`: every job passed, including the service and browser suites and [the installation](https://github.com/fuzzypeanut/contacts/actions/runs/52326351284/job/161855922713). There an administrator installed the signed release through the Registry and entered the OAuth input as `{}`. The installed release offered no direct import, because no source was approved.
+- [Platform PR 268](https://github.com/fuzzypeanut/fuzzypeanut/pull/268) at `8250f10`: [the Compose upgrade](https://github.com/fuzzypeanut/fuzzypeanut/actions/runs/52313448468/job/161789554251) and [Helm](https://github.com/fuzzypeanut/fuzzypeanut/actions/runs/52313448468/job/161813053570) passed. The Contacts there is an earlier release that only declares the inputs. The tests measure whether its workload can reach a source. They do not import anything.
+- [Contacts PR 23](https://github.com/fuzzypeanut/contacts/pull/23) limits how much of the service one organization can use and records the outcome of an interrupted operation. It is a separate change with its own evidence.
+
+#### Still open
+
+No direct import has run on an installed platform. Every import so far ran in the test suites, against the real Contacts service but with Gateway fixtures. This needs a synthetic source that an installed Contacts can reach, on Compose and on Helm, and an import that is repeated without duplicates. No owner account is needed. Once the platform's own suite includes a Contacts with direct imports, `tools/installer/tests/contacts-migration-update.sh` there needs a new fixture anyway, because the update it tests will no longer add the inputs.
 
 #### Owner checks still open
 
