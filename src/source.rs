@@ -3,17 +3,17 @@
 //! A source page becomes ordinary vCards whose UID identifies the provider, account and source record. The existing
 //! import previews, confirms, deduplicates and records them, so nothing here writes a contact. The operator decides
 //! which origins can be reached. Credentials live only in this process, for one account, for at most 30 minutes.
-use std::{collections::{HashMap, HashSet}, net::{IpAddr, Ipv4Addr, SocketAddr}, sync::{Arc, Mutex, MutexGuard},
+use std::{collections::{BTreeMap, HashMap, HashSet}, net::{IpAddr, Ipv4Addr, SocketAddr}, sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant}};
 
 use axum::{Json, extract::{State, rejection::JsonRejection}, http::{HeaderMap, Method, StatusCode, header}};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Url, dns::{Addrs, Name, Resolve, Resolving}};
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{Deserialize, Deserializer, Serialize, de::{DeserializeOwned, Error, SeqAccess, Visitor}};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use crate::{App, Claims, Fault, Fields, INVALID, UNAVAILABLE, actor,
@@ -32,6 +32,15 @@ const DEFAULT_FOLDER: &str = "default";
 const PAGE: usize = 50;
 const PAGES: usize = 200;
 const BOOK_LIMIT: usize = 10_000;
+/// Pages of changes read to list a book whose server cuts a plain listing short.
+const CHANGES: usize = 50;
+/// The paths of one address book, and all listings and folders held for every account, in bytes.
+const LISTING: usize = 3 * 1024 * 1024;
+const KEPT: usize = 20 * 1024 * 1024;
+const PATH_LIMIT: usize = 1024;
+/// A provider's page has at most 100 records. One larger than this cannot fit Contacts' limits.
+const RECORDS: usize = 1000;
+const RECORD_BYTES: usize = 64 * 1024;
 const REDIRECTS: usize = 3;
 const FLOW_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const CREDENTIAL_LIFETIME: Duration = Duration::from_secs(30 * 60);
@@ -47,6 +56,8 @@ const EXPIRED: Fault = Fault(StatusCode::CONFLICT, "IMPORT_SOURCE_EXPIRED", "Con
 const REFUSED: Fault = Fault(StatusCode::CONFLICT, "IMPORT_SOURCE_REFUSED", "The import source refused access.");
 const LIMITED: Fault = Fault(StatusCode::TOO_MANY_REQUESTS, "IMPORT_SOURCE_LIMITED", "The import source is busy. Try again later.");
 const FAILED: Fault = Fault(StatusCode::BAD_GATEWAY, "IMPORT_SOURCE_FAILED", "The import source did not answer correctly. Try again.");
+const INCOMPLETE: Fault = Fault(StatusCode::BAD_GATEWAY, "IMPORT_SOURCE_INCOMPLETE",
+    "This address book is too large, or its server did not list all of it. Nothing was read.");
 // Two kinds of failure a smaller page can avoid. Outside a page both are FAILED.
 const UNREADABLE: Fault = Fault(StatusCode::BAD_GATEWAY, "UNREADABLE", "");
 const SLOW: Fault = Fault(StatusCode::BAD_GATEWAY, "SLOW", "");
@@ -168,7 +179,12 @@ enum Secret { Token(String), Password(String, String) }
 struct Folder { id: String, name: String }
 
 #[derive(Clone)]
-enum Step { Google(Option<String>), Graph(Url), Cards(Vec<String>) }
+enum Step { Google(Option<String>), Graph(Url), Cards(Vec<String>),
+    /// Labels of entries the server listed in a way that cannot be read.
+    Unusable(Vec<String>) }
+
+/// Where each page of one folder read so far starts, so an interrupted page can be read again.
+struct Listing { folder: String, steps: Vec<Step>, _kept: Option<OwnedSemaphorePermit> }
 
 struct Connection {
     organization: String,
@@ -178,8 +194,9 @@ struct Connection {
     secret: Secret,
     expires: Instant,
     folders: Vec<Folder>,
-    /// Where each page read so far starts, so an interrupted page can be read again.
-    steps: tokio::sync::Mutex<HashMap<String, Vec<Step>>>,
+    _kept: OwnedSemaphorePermit,
+    /// The folder being read. Another folder replaces it.
+    listing: tokio::sync::Mutex<Option<Listing>>,
 }
 
 pub(crate) struct Sources {
@@ -188,6 +205,9 @@ pub(crate) struct Sources {
     flows: Mutex<HashMap<String, Flow>>,
     connections: Mutex<HashMap<Uuid, Arc<Connection>>>,
     work: Semaphore,
+    /// One reply is parsed at a time, because parsing needs several times its size.
+    reading: tokio::sync::Mutex<()>,
+    kept: Arc<Semaphore>,
     busy: Mutex<HashSet<(String, Uuid)>>,
 }
 
@@ -222,6 +242,7 @@ impl Sources {
             Default::default()
         });
         Self { destinations, clients, flows: Mutex::default(), connections: Mutex::default(), work: Semaphore::new(WORK),
+            reading: Default::default(), kept: Arc::new(Semaphore::new(KEPT)),
             busy: Mutex::default() }
     }
 
@@ -283,6 +304,15 @@ impl Sources {
         let person = (who.organization_id.clone(), who.sub);
         if !held(&self.busy).insert(person.clone()) { return Err(LIMITED); }
         Ok(Turn { busy: &self.busy, person, _slot: slot })
+    }
+
+    /// A share of the memory for what is held between requests.
+    fn keep(&self, bytes: usize) -> Result<OwnedSemaphorePermit, Fault> {
+        u32::try_from(bytes).ok().and_then(|bytes| self.kept.clone().try_acquire_many_owned(bytes).ok()).ok_or(LIMITED)
+    }
+
+    fn keep_folders(&self, folders: &[Folder]) -> Result<OwnedSemaphorePermit, Fault> {
+        self.keep(4096 + folders.iter().map(|folder| held_size(&folder.id) + held_size(&folder.name)).sum::<usize>())
     }
 
     fn purge(&self) {
@@ -364,7 +394,10 @@ impl Sources {
     async fn json<T: DeserializeOwned>(&self, url: &Url, secret: &Secret, headers: &[(&str, &str)]) -> Result<T, Fault> {
         let reply = self.send(&Method::GET, url, Some(secret), headers, Body::None).await?;
         match reply.status {
-            StatusCode::OK => serde_json::from_slice(&reply.body).map_err(|_| FAILED),
+            StatusCode::OK => {
+                let _one = self.reading.lock().await;
+                serde_json::from_slice(&reply.body).map_err(|_| FAILED)
+            }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(REFUSED),
             _ => Err(FAILED),
         }
@@ -431,9 +464,9 @@ impl Sources {
         } else {
             (microsoft_account(granted.id_token.as_deref(), &client.client_id)?, self.graph_folders(&secret).await?)
         };
-        if account.is_empty() { return Err(FAILED); }
+        if account.is_empty() || account.len() > 1024 { return Err(FAILED); }
         Ok(Connection { organization: flow.organization.clone(), actor: flow.actor, provider: flow.provider, account, secret,
-            expires, folders, steps: Default::default() })
+            expires, _kept: self.keep_folders(&folders)?, folders, listing: Default::default() })
     }
 
     // Google People API.
@@ -441,14 +474,15 @@ impl Sources {
     async fn google_page(&self, secret: &Secret, token: Option<&str>) -> Result<(Vec<Item>, Option<Step>), Fault> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Listing { #[serde(default)] connections: Vec<Value>, next_page_token: Option<String> }
+        struct Page { #[serde(default, deserialize_with = "few")] connections: Vec<Record<Google>>, next_page_token: Option<String> }
         let mut url = Url::parse(&format!("{GOOGLE_API}/connections")).map_err(|_| UNAVAILABLE)?;
         url.query_pairs_mut().append_pair("personFields", "names,emailAddresses,phoneNumbers,addresses,organizations,biographies")
             .append_pair("sources", "READ_SOURCE_TYPE_CONTACT").append_pair("pageSize", &PAGE.to_string());
         if let Some(token) = token { url.query_pairs_mut().append_pair("pageToken", token); }
-        let listing: Listing = self.json(&url, secret, &[]).await?;
-        let items = listing.connections.into_iter().map(|person| google_item(&person)).collect::<Result<Vec<_>, _>>()?;
-        Ok((items, listing.next_page_token.filter(|token| !token.is_empty()).map(|token| Step::Google(Some(token)))))
+        let page: Page = self.json(&url, secret, &[]).await?;
+        let next = page.next_page_token.filter(|token| !token.is_empty());
+        if next.as_ref().is_some_and(|token| token.len() > 4096) { return Err(FAILED); }
+        Ok((page.connections.into_iter().map(|record| record.0).collect(), next.map(|token| Step::Google(Some(token)))))
     }
 
     // Microsoft Graph.
@@ -475,16 +509,24 @@ impl Sources {
 
     // Remote CardDAV.
 
-    async fn dav(&self, method: &str, start: &Url, secret: &Secret, depth: &str, body: &str) -> Result<(Url, Element), Fault> {
+    /// Hands every part of a multistatus reply to `read`, with the address that answered. What `read` collected counts
+    /// only when the whole reply was valid.
+    async fn dav(&self, method: &str, start: &Url, secret: &Secret, depth: &str, body: &str,
+        mut read: impl FnMut(&Url, Element) -> Result<(), Fault>) -> Result<(), Fault>
+    {
         let method = Method::from_bytes(method.as_bytes()).map_err(|_| UNAVAILABLE)?;
         let mut url = start.clone();
         for _ in 0..=REDIRECTS {
             let reply = self.send(&method, &url, Some(secret), &[("depth", depth)], Body::Xml(body)).await?;
             match reply.status {
                 StatusCode::MULTI_STATUS => {
-                    let root = xml::parse_reply(&reply.body).ok().flatten().filter(|root| root.is(DAV_NS, "multistatus")).ok_or(UNREADABLE)?;
-                    return Ok((url, root));
+                    let _one = self.reading.lock().await;
+                    let mut result = Ok(());
+                    xml::parse_reply(&reply.body, &mut |part| if result.is_ok() { result = read(&url, part) })
+                        .ok().flatten().filter(|root| root.is(DAV_NS, "multistatus")).ok_or(UNREADABLE)?;
+                    return result;
                 }
+                StatusCode::INSUFFICIENT_STORAGE | StatusCode::PAYLOAD_TOO_LARGE => return Err(UNREADABLE),
                 StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT =>
                     url = same_origin(&url, reply.location.as_deref().ok_or(FAILED)?)?,
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(REFUSED),
@@ -498,44 +540,65 @@ impl Sources {
     async fn dav_books(&self, start: &Url, secret: &Secret) -> Result<Vec<Folder>, Fault> {
         const FIND: &str = "<propfind xmlns=\"DAV:\"><prop><resourcetype/><displayname/><current-user-principal/>\
             <addressbook-home-set xmlns=\"urn:ietf:params:xml:ns:carddav\"/></prop></propfind>";
-        let found = if start.path() == "/" {
+        let look = async |url: &Url, depth: &str| {
+            let mut found = Found::default();
+            self.dav("PROPFIND", url, secret, depth, FIND, |base, part| found.read(base, &part)).await.map(|()| found)
+        };
+        let mut found = if start.path() == "/" {
             let known = start.join("/.well-known/carddav").map_err(|_| INVALID)?;
-            match self.dav("PROPFIND", &known, secret, "0", FIND).await {
-                Err(error) if error.1 == FAILED.1 || too_much(&error) => self.dav("PROPFIND", start, secret, "0", FIND).await?,
+            match look(&known, "0").await {
+                Err(error) if error.1 == FAILED.1 || too_much(&error) => look(start, "0").await?,
                 other => other?,
             }
-        } else { self.dav("PROPFIND", start, secret, "0", FIND).await? };
-        let (mut base, mut root) = found;
-        if let Some(book) = books(&base, &root)?.pop() { return Ok(vec![book]); }
-        let mut homes = links(&base, &root, CARD_NS, "addressbook-home-set")?;
-        if homes.is_empty() {
-            let principal = links(&base, &root, DAV_NS, "current-user-principal")?.into_iter().next().ok_or(FAILED)?;
-            (base, root) = self.dav("PROPFIND", &principal, secret, "0", FIND).await?;
-            homes = links(&base, &root, CARD_NS, "addressbook-home-set")?;
+        } else { look(start, "0").await? };
+        if let Some(book) = found.books.pop() { return Ok(vec![book]); }
+        if found.homes.is_empty() {
+            let principal = found.principals.into_iter().next().ok_or(FAILED)?;
+            found = look(&principal, "0").await?;
         }
+        if found.homes.len() > 5 { return Err(INCOMPLETE); }
         let mut result = Vec::new();
-        for home in homes.iter().take(5) {
-            let (base, root) = self.dav("PROPFIND", home, secret, "1", FIND).await?;
-            result.extend(books(&base, &root)?);
-        }
-        if result.is_empty() || result.len() > 200 { return Err(FAILED); }
+        for home in &found.homes { result.extend(look(home, "1").await?.books); }
+        if result.is_empty() { return Err(FAILED); }
+        if result.len() > 200 { return Err(INCOMPLETE); }
         Ok(result)
     }
 
+    /// Every card of a book, or a failure. A server that cuts the listing short is asked for the book's changes since
+    /// the beginning instead (RFC 6578), which come in pages.
     async fn dav_cards(&self, secret: &Secret, book: &Url) -> Result<Vec<Step>, Fault> {
         const LIST: &str = "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/></prop></propfind>";
-        let (base, root) = self.dav("PROPFIND", book, secret, "1", LIST).await?;
-        let mut cards = Vec::new();
-        for response in root.all(DAV_NS, "response") {
-            let Some(properties) = properties(response) else { continue };
-            if properties.child(DAV_NS, "resourcetype").is_some_and(|kind| kind.child(DAV_NS, "collection").is_some()) { continue; }
-            let url = same_origin(&base, href(response).ok_or(FAILED)?)?;
-            if url.path().starts_with(base.path()) && url.path() != base.path() { cards.push(url.path().to_owned()); }
+        let mut cards = Cards::default();
+        let cut = match self.dav("PROPFIND", book, secret, "1", LIST, |base, part| cards.read(base, &part, false)).await {
+            Ok(()) => cards.cut,
+            Err(fault) if fault.1 == UNREADABLE.1 => true,
+            Err(fault) => return Err(fault),
+        };
+        if cut { cards = self.dav_changes(secret, book).await?; }
+        let paths: Vec<String> = cards.paths.into_iter().map(|(key, path)| path.unwrap_or(key)).collect();
+        if paths.len() + cards.unusable.len() > BOOK_LIMIT { return Err(INCOMPLETE); }
+        Ok(paths.chunks(PAGE).map(|chunk| Step::Cards(chunk.to_vec()))
+            .chain(cards.unusable.chunks(PAGE).map(|chunk| Step::Unusable(chunk.to_vec()))).collect())
+    }
+
+    async fn dav_changes(&self, secret: &Secret, book: &Url) -> Result<Cards, Fault> {
+        let mut cards = Cards::default();
+        let mut token = String::new();
+        for _ in 0..CHANGES {
+            let body = format!("<sync-collection xmlns=\"DAV:\"><sync-token>{}</sync-token><sync-level>1</sync-level>\
+                <limit><nresults>1000</nresults></limit><prop><resourcetype/><getetag/></prop></sync-collection>", xml::escape(&token));
+            (cards.cut, cards.token) = (false, String::new());
+            match self.dav("REPORT", book, secret, "0", &body, |base, part| cards.read(base, &part, true)).await {
+                Ok(()) => {}
+                Err(fault) if fault.1 == LIMITED.1 => return Err(fault),
+                // Also a server without this report. The credential is fine: it just listed a part of the book.
+                Err(_) => return Err(INCOMPLETE),
+            }
+            if !cards.cut { return Ok(cards); }
+            if cards.token.is_empty() || cards.token == token || cards.paths.len() > BOOK_LIMIT { break; }
+            token.clone_from(&cards.token);
         }
-        cards.sort();
-        cards.dedup();
-        if cards.len() > BOOK_LIMIT { return Err(FAILED); }
-        Ok(cards.chunks(PAGE).map(|chunk| Step::Cards(chunk.to_vec())).collect())
+        Err(INCOMPLETE)
     }
 
     async fn dav_page(&self, secret: &Secret, book: &Url, cards: &[String]) -> Result<Vec<Item>, Fault> {
@@ -544,35 +607,51 @@ impl Sources {
             .iter().map(|name| format!("<C:prop name=\"{name}\"/>")).collect();
         let hrefs: String = cards.iter().map(|path| format!("<href>{}</href>", xml::escape(path))).collect();
         let body = format!("<C:addressbook-multiget xmlns=\"DAV:\" xmlns:C=\"{CARD_NS}\"><prop><C:address-data>{wanted}</C:address-data></prop>{hrefs}</C:addressbook-multiget>");
-        let (base, root) = self.dav("REPORT", book, secret, "1", &body).await?;
-        let mut found = HashMap::new();
-        for response in root.all(DAV_NS, "response") {
-            let path = same_origin(&base, href(response).ok_or(FAILED)?)?.path().to_owned();
-            if let Some(card) = properties(response).and_then(|p| p.child(CARD_NS, "address-data")) { found.insert(path, card.text.clone()); }
-        }
-        // A card that disappeared or cannot be read is reported, not silently left out.
-        Ok(cards.iter().map(|path| {
-            let parsed = found.get(path).and_then(|text| exchange::parse_vcard_import(text).ok()).filter(|cards| cards.len() == 1)
-                .and_then(|mut cards| cards.pop());
-            match parsed {
-                Some((fields, uid)) => Item { source: uid.unwrap_or_else(|| path.clone()), fields: Ok(fields) },
-                None => Item { source: path.clone(), fields: Err(card_label(path)) },
+        let keys: Vec<String> = cards.iter().map(|path| canonical(path)).collect();
+        let mut found: HashMap<&str, Option<(Fields, Option<String>)>> = HashMap::new();
+        self.dav("REPORT", book, secret, "1", &body, |base, part| {
+            if !part.is(DAV_NS, "response") { return Ok(()); }
+            let key = canonical(same_origin(base, href(&part).ok_or(FAILED)?)?.path());
+            let Some(key) = keys.iter().find(|known| **known == key) else {
+                // Part of the page is missing. A smaller page can hold it.
+                return if cut(&part) { Err(UNREADABLE) } else { Ok(()) };
+            };
+            if let Some(card) = properties(&part).and_then(|p| p.child(CARD_NS, "address-data")) {
+                found.insert(key, exchange::parse_vcard_import(&card.text).ok().filter(|cards| cards.len() == 1)
+                    .and_then(|mut cards| cards.pop()));
             }
+            Ok(())
+        }).await?;
+        // A card that disappeared or cannot be read is reported, not silently left out.
+        Ok(keys.iter().zip(cards).map(|(key, path)| match found.remove(key.as_str()).flatten() {
+            Some((fields, uid)) => Item { source: uid.unwrap_or_else(|| key.clone()), fields: Ok(fields) },
+            None => Item { source: key.clone(), fields: Err(card_label(path)) },
         }).collect())
     }
 
     async fn page(&self, connection: &Connection, folder: &Folder, page: usize) -> Result<(Vec<Item>, bool), Fault> {
-        let mut all = connection.steps.try_lock().map_err(|_| LIMITED)?;
-        if !all.contains_key(&folder.id) {
-            let first = match connection.provider {
+        let mut listing = connection.listing.try_lock().map_err(|_| LIMITED)?;
+        if listing.as_ref().is_none_or(|listing| listing.folder != folder.id) {
+            // The old listing makes room first.
+            *listing = None;
+            let steps = match connection.provider {
                 Provider::Google => vec![Step::Google(None)],
                 Provider::Microsoft => vec![Step::Graph(graph_contacts(&folder.id)?)],
                 Provider::Carddav => self.dav_cards(&connection.secret, &Url::parse(&folder.id).map_err(|_| UNAVAILABLE)?).await?,
             };
-            all.insert(folder.id.clone(), first);
+            let size = steps.iter().map(|step| match step {
+                Step::Cards(names) | Step::Unusable(names) => names.iter().map(|name| held_size(name)).sum(),
+                _ => 0,
+            }).sum::<usize>();
+            let kept = if size == 0 { None } else { Some(self.keep(size)?) };
+            *listing = Some(Listing { folder: folder.id.clone(), steps, _kept: kept });
         }
-        let steps = all.get_mut(&folder.id).ok_or(UNAVAILABLE)?;
+        let steps = &mut listing.as_mut().ok_or(UNAVAILABLE)?.steps;
         if steps.is_empty() && page == 0 { return Ok((Vec::new(), false)); }
+        if let Some(Step::Unusable(labels)) = steps.get(page) {
+            let items = labels.iter().map(|label| Item { source: label.clone(), fields: Err(label.clone()) }).collect();
+            return Ok((items, page + 1 < steps.len()));
+        }
         let mut again = false;
         loop {
             // A page that is too large or slow is cut in half for good, so trying again continues from there. A single
@@ -597,11 +676,11 @@ impl Sources {
         let (items, next) = match steps.get(page).cloned().ok_or(INVALID)? {
             Step::Google(token) => self.google_page(&connection.secret, token.as_deref()).await?,
             Step::Graph(url) => {
-                let found: GraphPage<Value> = self.graph(&connection.secret, &url).await?;
+                let found: GraphPage<Record<Graph>> = self.graph(&connection.secret, &url).await?;
                 let next = continuation(found.next.as_deref())?.map(Step::Graph);
-                (found.value.iter().map(graph_item).collect::<Result<_, _>>()?, next)
+                (found.value.into_iter().map(|record| record.0).collect(), next)
             }
-            Step::Cards(_) => return Err(UNAVAILABLE),
+            Step::Cards(_) | Step::Unusable(_) => return Err(UNAVAILABLE),
         };
         if let Some(next) = next {
             if page + 1 >= PAGES { return Err(FAILED); }
@@ -617,8 +696,44 @@ enum Body<'a> { None, Form(&'a [(&'a str, &'a str)]), Xml(&'a str) }
 /// One source record: its identifier there, and either its fields or a label for a record that cannot be imported.
 struct Item { source: String, fields: Result<Fields, String> }
 
+/// A provider's record becomes an item while the reply is read, so only one is ever held as a JSON tree.
+trait Source { fn item(record: &Value) -> Result<Item, Fault>; }
+struct Google;
+struct Graph;
+impl Source for Google { fn item(record: &Value) -> Result<Item, Fault> { google_item(record) } }
+impl Source for Graph { fn item(record: &Value) -> Result<Item, Fault> { graph_item(record) } }
+struct Record<S>(Item, std::marker::PhantomData<S>);
+
+impl<'de, S: Source> Deserialize<'de> for Record<S> {
+    fn deserialize<D: Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
+        let raw = <&RawValue>::deserialize(source)?.get();
+        let item = if raw.len() > RECORD_BYTES { Item { source: String::new(), fields: Err("Unnamed (too large)".into()) } }
+            else { S::item(&serde_json::from_str(raw).map_err(Error::custom)?).map_err(|fault| Error::custom(fault.1))? };
+        Ok(Self(item, std::marker::PhantomData))
+    }
+}
+
+/// A list of at most RECORDS entries.
+fn few<'de, D: Deserializer<'de>, T: Deserialize<'de>>(source: D) -> Result<Vec<T>, D::Error> {
+    struct Few<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Few<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result { out.write_str("a short list") }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Vec<T>, A::Error> {
+            let mut all = Vec::new();
+            while let Some(entry) = entries.next_element()? {
+                if all.len() == RECORDS { return Err(Error::custom("too many records")); }
+                all.push(entry);
+            }
+            Ok(all)
+        }
+    }
+    source.deserialize_seq(Few(std::marker::PhantomData))
+}
+
 #[derive(Deserialize)]
-struct GraphPage<T> { value: Vec<T>, #[serde(rename = "@odata.nextLink")] next: Option<String> }
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct GraphPage<T> { #[serde(deserialize_with = "few")] value: Vec<T>, #[serde(rename = "@odata.nextLink")] next: Option<String> }
 
 fn card_label(path: &str) -> String { display(path.rsplit('/').next().unwrap_or_default()) }
 
@@ -664,6 +779,7 @@ fn continuation(link: Option<&str>) -> Result<Option<Url>, Fault> {
 }
 
 fn same_origin(base: &Url, target: &str) -> Result<Url, Fault> {
+    if target.len() > 8192 { return Err(FAILED); }
     let url = base.join(target).map_err(|_| FAILED)?;
     if url.origin() != base.origin() || !url.username().is_empty() || url.password().is_some() { return Err(DESTINATION); }
     Ok(url)
@@ -676,22 +792,105 @@ fn properties(response: &Element) -> Option<&Element> {
         .is_some_and(|status| status.text.split_whitespace().nth(1) == Some("200"))).and_then(|part| part.child(DAV_NS, "prop"))
 }
 
-fn links(base: &Url, root: &Element, ns: &str, name: &str) -> Result<Vec<Url>, Fault> {
-    root.all(DAV_NS, "response").filter_map(properties).filter_map(|prop| prop.child(ns, name))
-        .flat_map(|link| link.all(DAV_NS, "href")).map(|href| same_origin(base, href.text.trim())).collect()
+fn status(part: &Element) -> Option<&str> {
+    part.child(DAV_NS, "status").and_then(|status| status.text.split_whitespace().nth(1))
 }
 
-fn books(base: &Url, root: &Element) -> Result<Vec<Folder>, Fault> {
-    let mut result = Vec::new();
-    for response in root.all(DAV_NS, "response") {
-        let Some(prop) = properties(response) else { continue };
-        if prop.child(DAV_NS, "resourcetype").is_none_or(|kind| kind.child(CARD_NS, "addressbook").is_none()) { continue; }
-        let mut url = same_origin(base, href(response).ok_or(FAILED)?)?;
-        if !url.path().ends_with('/') { url.set_path(&format!("{}/", url.path())); }
-        let name = prop.child(DAV_NS, "displayname").map(|name| name.text.as_str()).unwrap_or_default();
-        result.push(Folder { id: url.into(), name: display(name) });
+/// 507 Insufficient Storage: the server left something out here (RFC 6352 8.6.2, RFC 6578 3.6).
+fn cut(response: &Element) -> bool {
+    status(response) == Some("507") || response.all(DAV_NS, "propstat").any(|part| status(part) == Some("507"))
+}
+
+/// One spelling for every way to percent-encode a path. An encoded slash stays different from a slash.
+fn canonical(path: &str) -> String {
+    let (bytes, mut output, mut at) = (path.as_bytes(), String::with_capacity(path.len()), 0);
+    while at < bytes.len() {
+        let escaped = (bytes[at] == b'%').then(|| path.get(at + 1..at + 3)).flatten()
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        let byte = escaped.unwrap_or(bytes[at]);
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) || (byte == b'/' && escaped.is_none()) { output.push(byte.into()); }
+        else { output.push_str(&format!("%{byte:02X}")); }
+        at += if escaped.is_some() { 3 } else { 1 };
     }
-    Ok(result)
+    output
+}
+
+/// About what a string costs in memory.
+fn held_size(value: &str) -> usize { value.len() + 80 }
+
+/// What discovery finds in a reply.
+#[derive(Default)]
+struct Found { books: Vec<Folder>, homes: Vec<Url>, principals: Vec<Url> }
+
+impl Found {
+    fn read(&mut self, base: &Url, response: &Element) -> Result<(), Fault> {
+        if !response.is(DAV_NS, "response") { return Ok(()); }
+        if cut(response) { return Err(INCOMPLETE); }
+        let Some(prop) = properties(response) else { return Ok(()) };
+        let links = |ns: &str, name: &str| -> Result<Vec<Url>, Fault> {
+            prop.child(ns, name).into_iter().flat_map(|link| link.all(DAV_NS, "href"))
+                .map(|href| same_origin(base, href.text.trim())).collect()
+        };
+        self.homes.extend(links(CARD_NS, "addressbook-home-set")?);
+        self.principals.extend(links(DAV_NS, "current-user-principal")?);
+        if prop.child(DAV_NS, "resourcetype").is_some_and(|kind| kind.child(CARD_NS, "addressbook").is_some()) {
+            let mut url = same_origin(base, href(response).ok_or(FAILED)?)?;
+            if !url.path().ends_with('/') { url.set_path(&format!("{}/", url.path())); }
+            let name = prop.child(DAV_NS, "displayname").map(|name| name.text.as_str()).unwrap_or_default();
+            self.books.push(Folder { id: url.into(), name: display(name) });
+        }
+        Ok(())
+    }
+}
+
+/// A book's listing: each card by its canonical path, with the server's own spelling where that differs.
+#[derive(Default)]
+struct Cards { paths: BTreeMap<String, Option<String>>, unusable: Vec<String>, size: usize, cut: bool, token: String }
+
+impl Cards {
+    fn read(&mut self, base: &Url, part: &Element, changes: bool) -> Result<(), Fault> {
+        if part.is(DAV_NS, "sync-token") {
+            let token = part.text.trim();
+            if token.len() > 2048 { return Err(FAILED); }
+            self.token = token.to_owned();
+        }
+        if !part.is(DAV_NS, "response") { return Ok(()); }
+        let url = same_origin(base, href(part).ok_or(FAILED)?)?;
+        let (key, book) = (canonical(url.path()), canonical(base.path()));
+        let book = book.trim_end_matches('/');
+        let inside = key.strip_prefix(book).is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'));
+        if !inside {
+            if cut(part) { self.cut = true; }
+            else if key.trim_end_matches('/') != book { self.leave_out(url.path())?; }
+            // The book itself, listed with its cards.
+            else if status(part).is_some_and(|status| !status.starts_with('2')) { return Err(FAILED); }
+            return Ok(());
+        }
+        if changes && status(part) == Some("404") {
+            self.paths.remove(&key);
+            return Ok(());
+        }
+        if properties(part).and_then(|prop| prop.child(DAV_NS, "resourcetype"))
+            .is_some_and(|kind| kind.child(DAV_NS, "collection").is_some()) { return Ok(()); }
+        if url.path().len() > PATH_LIMIT { return self.leave_out(url.path()); }
+        // Any other card is asked for, also when the server failed to describe it. If that fails too, it is reported.
+        let path = (url.path() != key).then(|| url.path().to_owned());
+        self.grow(held_size(&key) + path.as_deref().map_or(0, held_size))?;
+        self.paths.insert(key, path);
+        Ok(())
+    }
+
+    fn leave_out(&mut self, path: &str) -> Result<(), Fault> {
+        let label = card_label(path);
+        self.grow(held_size(&label))?;
+        self.unusable.push(label);
+        Ok(())
+    }
+
+    fn grow(&mut self, bytes: usize) -> Result<(), Fault> {
+        self.size += bytes;
+        if self.size > LISTING { Err(INCOMPLETE) } else { Ok(()) }
+    }
 }
 
 // Field mapping.
@@ -886,8 +1085,10 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body
                 _ => Err(DESTINATION),
             };
             outcome(&app, &who, entry, &result, 0).await?;
+            let folders = result?;
             connected(sources, Connection { organization: who.organization_id.clone(), actor: who.sub, provider: Provider::Carddav,
-                account, secret, expires: Instant::now() + CREDENTIAL_LIFETIME, folders: result?, steps: Default::default() })
+                account, secret, expires: Instant::now() + CREDENTIAL_LIFETIME, _kept: sources.keep_folders(&folders)?, folders,
+                listing: Default::default() })
         }
         Request::Read { connection: id, folder, page } => {
             let connection = sources.connection(&who, id)?;
@@ -995,6 +1196,51 @@ mod tests {
             if received.get("groups").is_none() { received["groups"] = json!([]); }
             assert_eq!(received, expected);
         }
+    }
+
+    #[test]
+    fn one_path_has_one_spelling() {
+        for (path, same) in [("/a/%6Fdd/x.vcf", "/a/odd/x.vcf"), ("/a/b@c.vcf", "/a/b%40c.vcf"), ("/a/%c3%a9", "/a/%C3%A9"), ("/a/(1)", "/a/%281%29")] {
+            assert_eq!(canonical(path), canonical(same));
+        }
+        for (path, different) in [("/a%2Fb", "/a/b"), ("/a%2540", "/a%40"), ("/a%zz", "/a%25z"), ("/a/B", "/a/b")] {
+            assert_ne!(canonical(path), canonical(different));
+        }
+    }
+
+    #[test]
+    fn a_listing_leaves_nothing_out_silently() {
+        let base = Url::parse("https://dav.test/book/").unwrap();
+        let read = |body: &str, changes: bool| {
+            let (mut cards, mut result) = (Cards::default(), Ok(()));
+            let body = format!("<multistatus xmlns=\"DAV:\">{body}</multistatus>");
+            xml::parse_reply(body.as_bytes(), &mut |part| if result.is_ok() { result = cards.read(&base, &part, changes) }).unwrap();
+            result.map(|()| cards)
+        };
+        let entry = |href: &str, code: &str| format!("<response><href>{href}</href><propstat><prop><getetag/></prop><status>HTTP/1.1 {code} X</status></propstat></response>");
+        let whole = |href: &str, code: &str| format!("<response><href>{href}</href><status>HTTP/1.1 {code} X</status></response>");
+        let cards = read(&[entry("/book/", "200"), entry("/book/1.vcf", "200"), entry("/book/2.vcf", "500"), whole("3.vcf", "404"),
+            entry("/%62ook/a@b.vcf", "200"), entry("/other/5.vcf", "200"), entry(&format!("/book/{}.vcf", "x".repeat(1024)), "200")].concat(), false).ok().unwrap();
+        assert!(!cards.cut && cards.unusable.len() == 2 && cards.unusable[0] == "5.vcf");
+        assert_eq!(cards.paths.keys().collect::<Vec<_>>(), ["/book/1.vcf", "/book/2.vcf", "/book/3.vcf", "/book/a%40b.vcf"]);
+        assert_eq!(cards.paths["/book/a%40b.vcf"].as_deref(), Some("/%62ook/a@b.vcf"));
+        // 507 for the book, however it is spelled or placed, means that cards are missing.
+        for body in [whole("/book/", "507"), whole("/%62ook", "507"), entry("/book/", "507")] { assert!(read(&body, false).ok().unwrap().cut); }
+        assert!(read(&whole("/book/", "500"), false).is_err());
+        assert!(read(&whole("https://elsewhere.test/book/1.vcf", "200"), false).is_err());
+        // In a list of changes, 404 is a removed card.
+        let cards = read(&[entry("/book/1.vcf", "200"), whole("/book/1.vcf", "404"), "<sync-token>t1</sync-token>".into()].concat(), true).ok().unwrap();
+        assert!(cards.paths.is_empty() && cards.token == "t1");
+    }
+
+    #[test]
+    fn a_page_of_records_is_bounded() {
+        let page = |records: String| serde_json::from_str::<GraphPage<Record<Graph>>>(&format!("{{\"value\":[{records}]}}"));
+        let one = "{\"id\":\"a\",\"displayName\":\"A\"}";
+        assert_eq!(page(vec![one; RECORDS].join(",")).unwrap().value.len(), RECORDS);
+        assert!(page(vec![one; RECORDS + 1].join(",")).is_err());
+        let large = page(format!("{{\"id\":\"a\",\"extra\":[{}0]}}", "{},".repeat(RECORD_BYTES))).unwrap();
+        assert!(large.value[0].0.fields.is_err());
     }
 
     #[test]

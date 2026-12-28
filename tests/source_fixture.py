@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import ssl
+import sys
 import time
 from urllib.parse import parse_qs, urlsplit
 from xml.sax.saxutils import escape
@@ -59,6 +60,52 @@ PHOTOS = {f"/dav/books/photos/{i:02}.vcf": f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:p
 
 # The server never answers in time for a page with the first card.
 LATE = {f"/dav/books/late/{i}.vcf": f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:late-{i}\r\nFN:Late {i}\r\nEND:VCARD\r\n" for i in range(2)}
+
+
+# A server that spells paths differently, fails to describe some cards and lists one card of another book.
+ODD = "/dav/odd/"
+PLAIN = "<d:resourcetype/><d:getetag>\"1\"</d:getetag>"
+BOOK = "<d:resourcetype><d:collection/><c:addressbook/></d:resourcetype><d:displayname>{}</d:displayname>"
+CUT = ("<d:response><d:href>{}</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status>"
+       "<d:error><d:number-of-matches-within-limits/></d:error></d:response>")
+
+
+def closing(text, more):
+    """The same multistatus with one more part."""
+    return text.replace("</d:multistatus>", more + "</d:multistatus>")
+
+
+def hostile(kind):
+    """Small replies that cost many times their size when they are held as a tree, and one that is as large as allowed."""
+    part = {"nested": ("<a>" * 12 + "</a>" * 12) * 6600,
+            "flat": "<a/>" * 79_000,
+            "attributes": "<a a='' b='' c='' d='' e='' f='' g='' h=''/>" * 79_000,
+            "cards": ""}[kind]
+    if kind == "cards":
+        # Valid, and just under the limits of one reply.
+        return multistatus(*((f"/dav/bomb/{kind}/{i}-{'x' * 180}.vcf", PLAIN) for i in range(9_900)))
+    return closing(multistatus(), f"<d:response>{part}</d:response>")
+
+
+def ourselves(command, path, body, depth):
+    """Contacts' own CardDAV server, reached as the Gateway would for a connected device of org-second."""
+    from ssl import create_default_context
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    sys.argv[1:] = ["library"]
+    import crud
+    tls = create_default_context(cafile=ROOT / "ca.crt")
+    tls.load_cert_chain(ROOT / "tls.crt", ROOT / "tls.key")
+    org, books = json.loads((ROOT / "source-books").read_text())
+    proof = crud.token(org, crud.actor, device_protocol="carddav", device_books=books)
+    asked = Request(crud.url.rsplit("/", 1)[0] + path.removeprefix("/dav/carddav").replace("/", "/dav/", 1), method=command,
+                    data=body.encode(), headers={"Authorization": "Bearer " + proof, "Depth": depth, "Content-Type": "application/xml"})
+    try:
+        answer = urlopen(asked, context=tls, timeout=30)
+    except HTTPError as error:
+        answer = error
+    with answer:
+        return answer.code, answer.read().decode()
 
 
 def multistatus(*responses):
@@ -114,6 +161,8 @@ class Source(BaseHTTPRequestHandler):
             return self.reply(200, {"resourceName": "people/account-1", "etag": "%x"})
         if host == "people.googleapis.com" and url.path == "/v1/people/me/connections":
             assert query["pageSize"] == "50" and "names" in query["personFields"]
+            if mode == "bomb":
+                return self.reply(200, '{"connections":[{"resourceName":"a","x":[' + '{"":0},' * 550_000 + "0]}]}")
             return self.reply(200, GOOGLE[query.get("pageToken")], short=mode == "interrupted" and "pageToken" in query)
         if host == "graph.microsoft.com":
             assert self.headers["Prefer"] == 'IdType="ImmutableId"'
@@ -152,6 +201,14 @@ class Source(BaseHTTPRequestHandler):
             self.reply(207, multistatus(*responses), "application/xml; charset=utf-8")
         if self.headers.get("Authorization") != BASIC:
             return self.reply(401, "", headers=[("WWW-Authenticate", 'Basic realm="source"')])
+        if path.startswith("/dav/carddav/"):
+            return self.reply(*ourselves(self.command, path, body, self.headers["Depth"]), "application/xml; charset=utf-8")
+        if path.startswith(("/dav/odd/", "/dav/cut/", "/dav/stuck/", "/dav/bomb/")):
+            return self.unusual(path, body)
+        if self.command == "PROPFIND" and path == "/dav/cut-home/":
+            return xml((path, f"<d:resourcetype/><c:addressbook-home-set><d:href>{path}home/</d:href></c:addressbook-home-set>"))
+        if self.command == "PROPFIND" and path == "/dav/cut-home/home/":
+            return self.reply(207, closing(multistatus((path + "one/", BOOK.format("One"))), CUT.format(path)), "application/xml")
         if self.command == "PROPFIND" and path == "/.well-known/carddav":
             target = "https://elsewhere.test/dav/" if mode == "foreign" else "/dav/"
             return self.reply(301, "", headers=[("Location", target)])
@@ -189,6 +246,31 @@ class Source(BaseHTTPRequestHandler):
             changed = (lambda text: text.replace("Dav Two", "Dav Changed")) if mode == "changed" else (lambda text: text)
             return xml(*((card, f"<c:address-data>{escape(changed(text), {chr(13): '&#13;'})}</c:address-data>") for card, text in CARDS.items()),
                        ("/dav/books/people/gone.vcf", None))
+        self.reply(404, "")
+
+    def unusual(self, path, body):
+        def xml(text):
+            self.reply(207, text, "application/xml; charset=utf-8")
+        name = path.split("/")[2]
+        if self.command == "PROPFIND" and self.headers["Depth"] == "0":
+            return xml(multistatus((path, BOOK.format(name))))
+        if self.command == "PROPFIND" and name == "bomb":
+            return xml(hostile(path.split("/")[3]))
+        if self.command == "PROPFIND" and name in ("cut", "stuck"):
+            return xml(closing(multistatus((path, BOOK.format(name)), (path + "1.vcf", PLAIN)), CUT.format(path)))
+        if self.command == "REPORT" and name == "stuck" and "sync-collection" in body:
+            return xml(closing(multistatus((path + "1.vcf", PLAIN)), CUT.format(path) + "<d:sync-token>same</d:sync-token>"))
+        if self.command == "REPORT" and name == "cut":
+            return self.reply(403, "")
+        if self.command == "PROPFIND" and name == "odd":
+            failing = "".join(f"<d:response><d:href>{ODD}{card}.vcf</d:href><d:propstat><d:prop><d:getetag/></d:prop>"
+                              "<d:status>HTTP/1.1 500 Internal Server Error</d:status></d:propstat></d:response>" for card in ("2", "3"))
+            return xml(closing(multistatus((path, BOOK.format(name)), (ODD + "0.vcf", PLAIN), ("/dav/%6Fdd/1.vcf", PLAIN),
+                                           (ODD + "a@b.vcf", PLAIN), ("/dav/other/9.vcf", PLAIN)), failing))
+        if self.command == "REPORT" and name == "odd":
+            assert "/dav/%6Fdd/1.vcf" in body and "9.vcf" not in body
+            return xml(multistatus(*((ODD + card, "<c:address-data>BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Odd " + card[0] + "\r\nEND:VCARD\r\n</c:address-data>")
+                                     for card in ("0.vcf", "1.vcf", "2.vcf", "a%40b.vcf"))))
         self.reply(404, "")
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_PROPFIND = do_REPORT = do_PROPPATCH = do_MKCOL = answer

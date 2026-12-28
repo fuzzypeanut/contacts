@@ -83,6 +83,7 @@
     IMPORT_SOURCE_EXPIRED:'The connection has ended. Connect again. Contacts you already imported will not be repeated.',
     IMPORT_SOURCE_REFUSED:'The source refused access. Check your account and permission, then connect again.',
     IMPORT_SOURCE_LIMITED:'The source is busy. Wait a moment, then try again.',
+    IMPORT_SOURCE_INCOMPLETE:'This address book is too large, or its server did not list all of it. Nothing was read. Export it to a file instead.',
   }
   function disconnect() {
     const id = connection?.connection
@@ -308,7 +309,7 @@
               </fieldset>
             {:else if !imported}<p>There are no contacts to import on this page.</p>{/if}
             {#if found.skipped.length}
-              <Status kind="info">{found.skipped.length} contact(s) cannot be imported because they are incomplete or too large: {found.skipped.join(', ')}</Status>
+              <Status kind="info">{found.skipped.length} contact(s) cannot be imported because they are incomplete, too large or could not be read: {found.skipped.join(', ')}</Status>
             {/if}
             {#if found.next}<div><Button onclick={() => { imported = ''; void task(() => load(page+1),'This page could not be read. Try again.') }} disabled={busy}>Next page</Button></div>{/if}
           {/if}

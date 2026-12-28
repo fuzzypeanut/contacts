@@ -17,10 +17,11 @@ Choose the source and connect. Google and Microsoft ask for your consent on thei
 
 - Contacts only reads. It asks for read-only access and sends no change to the source.
 - A page holds up to 50 contacts, fewer if a CardDAV server sends more than 4 MiB for them or takes longer than 8 seconds, and one source address book up to 10,000.
+- A CardDAV server that lists only part of a large book is asked for the rest with a `sync-collection` report (RFC 6578). FuzzyPeanut's own CardDAV server supports this, so its books of more than 1,000 contacts import completely. If the server does not support it, or the book has more than 10,000 contacts, Contacts says that the listing is incomplete and imports nothing from that book. Use a file export instead.
 - The sign-in or password is kept only in the memory of the Contacts service, for at most 30 minutes. Closing the window, a refusal by the source or a restart ends it earlier. No refresh token is requested.
 - Names, email addresses, telephone numbers, postal addresses, organization, job title and notes are imported. Outlook categories and CardDAV categories become groups. Photographs, birthdays, other fields, Google labels and nested Outlook folders are not imported.
-- A contact without any name, email address, telephone number or organization, or with a value longer than Contacts allows, is listed and left out. So is a CardDAV card that cannot be read, that the server does not send within 8 seconds in two attempts, or, on a server that sends photographs although they are not requested, a card over 256 KiB.
-- One person can use one source at a time. If the service is busy, try again.
+- A contact without any name, email address, telephone number or organization, or with a value longer than Contacts allows, is listed and left out. So is a Google or Microsoft record over 64 KiB, an entry a CardDAV server lists outside the chosen book, and a CardDAV card that cannot be read, that the server does not send within 8 seconds in two attempts, or, on a server that sends photographs although they are not requested, a card over 256 KiB.
+- One person can use one source at a time. If the service is busy, or already holds large listings for other people, try again later.
 - Contacts records who connected, read or closed which source origin before it does so, and then the outcome, without the account name, credential or contacts.
 
 ### Operator inputs

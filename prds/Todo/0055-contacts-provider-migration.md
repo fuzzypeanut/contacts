@@ -48,7 +48,7 @@ With the settings work of PRD 0069 on the same branch, the integrated service su
 |---|---|---|
 | Google People API | PKCE sign-in, read-only scope, two pages, selected contacts, refused and withheld consent, throttling, interrupted page, retry without duplicates | Real OAuth client, consent and account |
 | Microsoft Graph | Default and selected folder, pagination, refused consent, continuation to a foreign origin denied | Entra registration and real accounts |
-| Remote CardDAV | Discovery, book selection, list and multiget, foreign redirect and home denied, private DNS answer denied, wrong password | A real HTTPS CardDAV server |
+| Remote CardDAV | Discovery, book selection, list and multiget, foreign redirect and home denied, private DNS answer denied, wrong password, cut listings, 1,500 contacts from Contacts' own server | A real HTTPS CardDAV server |
 | Safe, explicit migration | No write before confirmation, repeated import adds nothing, changed source flagged without touching a local edit, identifiers scoped to provider, account, record and destination book; the source saw only reads | Real sources |
 | Failures, isolation and operations | Licence refusal, expired and revoked credentials, partial data, isolation between people and organizations, restart, access journal, no credential in the database or logs | Hosted Compose and Helm results, import through an installed platform, verified compatibility list |
 
@@ -57,6 +57,13 @@ On 2026-12-27, at commit `a42c6c4` with version `1.0.0-dev.31` on AMD64, `bash t
 On 2026-12-28, with the settings of PRD 0069 merged in, both operator inputs declared and the platform pinned at `737a55d2c72b38569c6296bdb7b89c7b46520be1`, `bash tests/compat.sh pinned service` and `bash tests/compat.sh pinned browser` passed on AMD64. `tests/browser-source.mjs` runs the signed module in the real Shell frontend against the real Contacts service: a CardDAV source and a Google sign-in, both synthetic, with refusal, two pages and a repeated import. The browser suite found that the Manage Contacts panel closed whenever the page updated, and the panel now keeps its state. The service run came before that change, which touches only `web/Contacts.svelte`. Installation through the Registry runs in hosted CI (`tests/install.sh`), where an administrator enters the OAuth input in the install dialog, and the Compose and Helm access commands in platform PR 268.
 
 The hosted Compose upgrade of that PR passed on 2026-12-28: the approval of the new inputs, access on and off, restart, restore and rollback. Its Helm run found that the cluster's admission policy refused the import network policy, so access could not be switched on there. Commit `5d52606` fixes the chart. The platform changes after `737a55d` touch only the chart, installer tests and their workflow, so the results above still apply to the new pin. The hosted Helm result for the fix is open.
+
+An independent review on 2026-12-28 found two defects, both fixed:
+
+- **Silent loss.** A card the server failed to describe, a path with another percent-encoding, and a listing cut short with 507 were dropped without a word. Contacts' own server cuts a listing after 1,000 cards. Paths are now compared in one spelling, every unusable entry is reported, and a cut listing is read again with `sync-collection`. If that is not possible the read fails with `IMPORT_SOURCE_INCOMPLETE`. `direct_import_complete` in tests/crud.py imports 1,500 contacts from Contacts' own server. The limit stays 10,000 cards for one book.
+- **Memory.** Six small nested replies at once ended the service at the package's 128 MiB. A multistatus reply is now read one response at a time, a provider's JSON one record at a time, only one reply is parsed at any moment, and all listings held between requests share 20 MiB. The service suite runs Contacts with 128 MiB and sends six hostile or very large replies at once.
+
+The same parser reads requests to Contacts' own CardDAV server, where the limits are smaller and the database pool of 8 bounds how many requests are held. 48 hostile requests at once did not end the service, before or after this change. A request may now have at most 2,000 attributes. With these fixes and platform `8250f10bafd58a64722a66952474b5c44505719a`, `bash tests/compat.sh pinned service` and `pinned browser` passed on AMD64 on 2026-12-28.
 
 Provisional decisions, 2026-12-27, each the restrictive choice:
 

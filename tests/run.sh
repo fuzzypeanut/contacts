@@ -83,7 +83,8 @@ docker run -d --name "$project-source" --network "${project}_postgres" --network
 source_origin=()
 if [[ "${FP_CONTACTS_SIGNED_BROWSER:-0}" == 1 ]]; then source_origin=(https://localhost:18443); fi
 fixture source_prepare "$(docker inspect "$project-source" --format "{{(index .NetworkSettings.Networks \"${project}_postgres\").IPAddress}}")" "${source_origin[@]}"
-docker run -d --name "$project-contacts" --network "${project}_postgres" --network-alias client \
+# With the memory the package declares.
+docker run -d --memory 128m --memory-swap 128m --name "$project-contacts" --network "${project}_postgres" --network-alias client \
     --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" -v "$root/client:/fixture:ro" \
     -v "$root/client/contacts-migration.json:/run/fp/application/egress/contacts-migration.json:ro" \
     -v "$root/client/contacts-migration-oauth:/run/fp/application/secrets/contacts-migration-oauth:ro" "$contacts" >/dev/null
@@ -182,6 +183,20 @@ compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_m PGPASSWORD="$(cat /
 SELECT count(DISTINCT operation) FROM dav_mutation WHERE operation IN ('copy','move-from','move-to');
 SQL
 echo 'PASS CardDAV COPY and MOVE are journaled in each affected book'
+
+# PRD 0055: complete imports and bounded memory. Only org-second gets the large book, so the suites below keep their data.
+compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_m PGPASSWORD="$(cat /fixture/second-migration)"
+    psql -Xq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL'
+INSERT INTO address_book (organization,id,owner,name,access) VALUES
+    ('org-second','10000000-0000-4000-8000-00000000000a','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','Large source','private');
+INSERT INTO contact (organization,actor,id,name,email,telephone,book_id)
+SELECT 'org-second','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',gen_random_uuid(),'Large '||lpad(i::text,4,'0'),
+    'large'||i||'@example.invalid','','10000000-0000-4000-8000-00000000000a' FROM generate_series(1,1500) i;
+SQL
+fixture direct_import_complete || logs
+fixture carddav_hostile || logs
+[[ "$(docker inspect "$project-contacts" --format '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}')" == "true false 0" ]] || logs
+docker stats --no-stream --format 'Contacts holds {{.MemUsage}} after these imports' "$project-contacts"
 
 # PRD 0017 named address-book sharing.
 fixture sharing_manage || logs

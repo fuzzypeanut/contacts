@@ -9,13 +9,16 @@ pub(crate) const DAV_NS: &str = "DAV:";
 pub(crate) const CARD_NS: &str = "urn:ietf:params:xml:ns:carddav";
 pub(crate) const BODY_LIMIT: usize = 256 * 1024;
 const DEPTH: usize = 15;
-struct Limits { body: usize, elements: usize, text: usize, hrefs: usize, namespaces: usize }
-const REQUEST: Limits = Limits { body: BODY_LIMIT, elements: 4000, text: 1024, hrefs: 1000, namespaces: 32 };
+/// `part` bounds the elements held at once below one child of the root, when the children are handed over one by one.
+struct Limits { body: usize, elements: usize, part: usize, attributes: usize, text: usize, hrefs: usize, namespaces: usize }
+const REQUEST: Limits = Limits { body: BODY_LIMIT, elements: 4000, part: 4000, attributes: 2000, text: 1024, hrefs: 1000,
+    namespaces: 32 };
 /// Replies of an approved remote address book hold whole cards and up to one listing of a large book.
 pub(crate) const REPLY_LIMIT: usize = 4 * 1024 * 1024;
-const REPLY: Limits = Limits { body: REPLY_LIMIT, elements: 80_000, text: 256 * 1024, hrefs: 12_000,
+const REPLY: Limits = Limits { body: REPLY_LIMIT, elements: 150_000, part: 1000, attributes: 150_000, text: 256 * 1024,
+    hrefs: 12_000,
     // Some servers declare their namespaces again on every response or property.
-    namespaces: 80_000 };
+    namespaces: 150_000 };
 const ATTRIBUTES: usize = 8;
 /// Everything in one start tag, with namespace declarations and prefixed attributes. The reader compares each one with
 /// all before it, so this bound keeps the work proportional to the size of the document.
@@ -80,15 +83,17 @@ fn text(bytes: &[u8]) -> Result<&str, XmlError> {
 /// Parse a request body into one element tree. An empty body is `None`. Document type declarations, processing
 /// instructions, undefined entities, unknown prefixes and anything beyond the fixed limits are refused.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Option<Element>, XmlError> {
-    parse_within(bytes, &REQUEST)
+    parse_within(bytes, &REQUEST, None)
 }
 
-/// The same strict parser for a multistatus reply received as a client.
-pub(crate) fn parse_reply(bytes: &[u8]) -> Result<Option<Element>, XmlError> {
-    parse_within(bytes, &REPLY)
+/// The same strict parser for a multistatus reply received as a client. Each child of the root goes to `each` as soon
+/// as it is complete and is not kept, so a reply never becomes one large tree. The returned root has no children. Until
+/// it is returned, the rest of the reply can still turn out to be invalid.
+pub(crate) fn parse_reply(bytes: &[u8], each: &mut dyn FnMut(Element)) -> Result<Option<Element>, XmlError> {
+    parse_within(bytes, &REPLY, Some(each))
 }
 
-fn parse_within(bytes: &[u8], limits: &Limits) -> Result<Option<Element>, XmlError> {
+fn parse_within(bytes: &[u8], limits: &Limits, mut each: Option<&mut dyn FnMut(Element)>) -> Result<Option<Element>, XmlError> {
     use XmlError::Invalid;
     if bytes.len() > limits.body {
         return Err(XmlError::TooLarge);
@@ -99,7 +104,21 @@ fn parse_within(bytes: &[u8], limits: &Limits) -> Result<Option<Element>, XmlErr
     let mut reader = NsReader::from_reader(bytes);
     let mut stack: Vec<Element> = Vec::new();
     let mut root: Option<Element> = None;
-    let (mut elements, mut hrefs, mut namespaces) = (0, 0, 0);
+    let (mut elements, mut part, mut attributes, mut hrefs, mut namespaces) = (0, 0, 0, 0, 0);
+    let mut place = |mut element: Element, stack: &mut Vec<Element>, root: &mut Option<Element>, part: &mut usize| {
+        // A tree of many small elements would otherwise hold several times its size in spare capacity.
+        element.children.shrink_to_fit();
+        element.attrs.shrink_to_fit();
+        let below_root = stack.len() == 1;
+        match (stack.last_mut(), &mut each) {
+            (Some(_), Some(each)) if below_root => {
+                each(element);
+                *part = 0;
+            }
+            (Some(parent), _) => parent.children.push(element),
+            (None, _) => *root = Some(element),
+        }
+    };
     fn append(stack: &mut [Element], value: &str, limit: usize) -> Result<(), XmlError> {
         match stack.last_mut() {
             None if value.trim().is_empty() => Ok(()),
@@ -125,7 +144,8 @@ fn parse_within(bytes: &[u8], limits: &Limits) -> Result<Option<Element>, XmlErr
         match event {
             Event::Start(ref node) | Event::Empty(ref node) => {
                 elements += 1;
-                if root.is_some() || elements > limits.elements || stack.len() >= DEPTH {
+                part += 1;
+                if root.is_some() || elements > limits.elements || part > limits.part || stack.len() >= DEPTH {
                     return Err(Invalid);
                 }
                 let name = text(node.local_name().into_inner())?.to_owned();
@@ -153,12 +173,13 @@ fn parse_within(bytes: &[u8], limits: &Limits) -> Result<Option<Element>, XmlErr
                         .map_err(|_| Invalid)?
                         .into_owned();
                     if attribute.key.prefix().is_none() {
+                        attributes += 1;
                         attrs.push((
                             text(attribute.key.local_name().into_inner())?.to_owned(),
                             value,
                         ));
                     }
-                    if attrs.len() > ATTRIBUTES {
+                    if attrs.len() > ATTRIBUTES || attributes > limits.attributes {
                         return Err(Invalid);
                     }
                 }
@@ -175,20 +196,14 @@ fn parse_within(bytes: &[u8], limits: &Limits) -> Result<Option<Element>, XmlErr
                     }
                 }
                 if matches!(event, Event::Empty(_)) {
-                    match stack.last_mut() {
-                        Some(parent) => parent.children.push(element),
-                        None => root = Some(element),
-                    }
+                    place(element, &mut stack, &mut root, &mut part);
                 } else {
                     stack.push(element);
                 }
             }
             Event::End(_) => {
                 let element = stack.pop().ok_or(Invalid)?;
-                match stack.last_mut() {
-                    Some(parent) => parent.children.push(element),
-                    None => root = Some(element),
-                }
+                place(element, &mut stack, &mut root, &mut part);
             }
             Event::Text(value) => append(&mut stack, &value.decode().map_err(|_| Invalid)?, limits.text)?,
             Event::CData(value) => append(&mut stack, &value.decode().map_err(|_| Invalid)?, limits.text)?,
@@ -319,21 +334,44 @@ mod tests {
     fn xml_reply_may_declare_namespaces_on_every_response() {
         let one = "<response xmlns=\"DAV:\"><propstat><prop xmlns:C=\"urn:ietf:params:xml:ns:carddav\"><C:address-data/></prop></propstat></response>";
         let many = format!("<D:multistatus xmlns:D=\"DAV:\">{}</D:multistatus>", one.repeat(2000));
-        let tree = parse_reply(many.as_bytes()).unwrap().unwrap();
-        assert_eq!(tree.all(DAV_NS, "response").count(), 2000);
+        let mut count = 0;
+        let root = parse_reply(many.as_bytes(), &mut |part| if part.is(DAV_NS, "response") { count += 1 }).unwrap().unwrap();
+        assert!(root.is(DAV_NS, "multistatus") && root.children.is_empty());
+        assert_eq!(count, 2000);
         // A request keeps its small bound.
         assert!(invalid(&format!("<D:multistatus xmlns:D=\"DAV:\">{}</D:multistatus>", one.repeat(20))));
+    }
+
+    #[test]
+    fn xml_reply_holds_one_bounded_response_at_a_time() {
+        let read = |body: String| {
+            let mut seen = 0;
+            parse_reply(body.as_bytes(), &mut |_| seen += 1).map(|_| seen)
+        };
+        let response = |count: usize| format!("<response>{}</response>", "<a/>".repeat(count));
+        assert_eq!(read(format!("<x>{}</x>", response(900).repeat(100))), Ok(100));
+        assert_eq!(read(format!("<x>{}{}</x>", response(900), response(1000))), Err(XmlError::Invalid));
+        // Many small nested elements cost far more memory than bytes.
+        let nested = format!("{}{}", "<a>".repeat(12), "</a>".repeat(12)).repeat(6600);
+        assert_eq!(read(format!("<x><response>{nested}</response></x>")), Err(XmlError::Invalid));
+    }
+
+    #[test]
+    fn xml_bounds_the_attributes_of_a_request() {
+        let body = |count: usize| format!("<x>{}</x>", "<y a='' b='' c='' d=''/>".repeat(count));
+        assert!(parse(body(500).as_bytes()).is_ok());
+        assert!(invalid(&body(501)));
     }
 
     #[test]
     fn xml_bounds_what_one_element_declares() {
         let element = |count: usize, one: fn(usize) -> String| format!("<x {}/>", (0..count).map(one).collect::<Vec<_>>().join(" "));
         let declared = |i| format!("xmlns:n{i}=\"u\"");
-        assert!(parse_reply(element(DECLARED, declared).as_bytes()).is_ok());
+        assert!(parse_reply(element(DECLARED, declared).as_bytes(), &mut |_| {}).is_ok());
         // Attributes with a prefix are not kept, but they count.
         for one in [declared as fn(usize) -> String, |i| format!("xml:a{i}=\"v\"")] {
             for count in [DECLARED + 1, 60_000] {
-                assert_eq!(parse_reply(element(count, one).as_bytes()), Err(XmlError::Invalid));
+                assert_eq!(parse_reply(element(count, one).as_bytes(), &mut |_| {}), Err(XmlError::Invalid));
             }
         }
     }

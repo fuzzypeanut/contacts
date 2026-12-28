@@ -741,7 +741,7 @@ def device(method, path, data=None, expected=207, who=actor, books=("personal",)
         response = error
     with response:
         body = response.read()
-        assert response.code == expected, (method, path, response.code, expected, body[:300])
+        assert response.code in (expected if isinstance(expected, tuple) else (expected,)), (method, path, response.code, expected, body[:300])
         return response.headers, body
 
 def can_write(book, who):
@@ -1636,6 +1636,85 @@ def direct_import():
     assert "unpinned.source.test" not in {host for host, *_ in log}, "a private DNS answer must not be used"
     print("PASS CardDAV import: discovery, selection, redirect and address policy, partial data, changed source; no source was changed")
 
+def read_book(address, org="org-first", timeout=50, **login):
+    """Every page of one CardDAV book."""
+    linked = source(org=org, timeout=timeout, **{**DAV_LOGIN, "url":address, **login})
+    contacts, skipped, page, more = [], [], 0, True
+    while more:
+        answer = source(org=org, timeout=timeout, operation="read", connection=linked["connection"], folder=linked["folders"][0]["id"], page=page)
+        contacts += answer["contacts"]
+        skipped += answer["skipped"]
+        page, more = page + 1, answer["next"]
+    return contacts, skipped
+
+def direct_import_complete():
+    """No entry of a remote book disappears silently, and no reply can exhaust the 128 MiB the package has (tests/run.sh)."""
+    from concurrent.futures import ThreadPoolExecutor
+    wait_for_contacts()
+    site = "https://dav.source.test/dav/"
+    contacts, skipped = read_book(site + "odd/")
+    assert sorted(c["name"] for c in contacts) == ["Odd 0", "Odd 1", "Odd 2", "Odd a"], contacts
+    assert sorted(skipped) == ["3.vcf", "9.vcf"], skipped
+    for name in ("cut", "stuck"):
+        linked = source(**{**DAV_LOGIN, "url":f"{site}{name}/"})
+        for _ in range(2):  # the refused report does not end the connection
+            source(502, "IMPORT_SOURCE_INCOMPLETE", operation="read", connection=linked["connection"], folder=f"{site}{name}/", page=0)
+    source(502, "IMPORT_SOURCE_INCOMPLETE", **{**DAV_LOGIN, "url":site + "cut-home/"})
+    print("PASS CardDAV import: other path spellings, cards the server fails on, a foreign card and cut listings are all reported")
+
+    # Contacts' own server lists 1000 cards and then answers 507. tests/run.sh stored 1500 cards in this book.
+    large = "10000000-0000-4000-8000-00000000000a"
+    write("source-books", ["org-second", [large]])
+    contacts, skipped = read_book(f"{site}carddav/books/{large}/", org="org-second")
+    assert {c["name"] for c in contacts} == {f"Large {i:04}" for i in range(1, 1501)} and len(contacts) == 1500 and not skipped, (len(contacts), skipped)
+    target = request("POST", fields={"name":"Copy of a large book","access":"private"}, path="books", org="org-second", expected=201)["id"]
+    imported = 0
+    for start in range(0, 1500, 50):
+        scope, batch = {"book":target, "format":"vcard"}, {"text":"".join(c["text"] for c in contacts[start:start + 50]), "skip_duplicates":True}
+        preview = request("POST", path="import", params=scope, fields=batch, org="org-second")
+        imported += request("POST", path="import", params=scope, fields={**batch, "confirmation":preview["confirmation"]}, org="org-second")["affected"]
+    assert imported == 1500
+    # The personal book of org-first has 25,000 cards, more than one import may list.
+    write("source-books", ["org-first", ["personal"]])
+    linked = source(**{**DAV_LOGIN, "url":site + "carddav/books/personal/"}, timeout=50)
+    source(502, "IMPORT_SOURCE_INCOMPLETE", operation="read", connection=linked["connection"], folder=linked["folders"][0]["id"], page=0, timeout=50)
+    print("PASS CardDAV import of 1500 contacts from Contacts' own server is complete, and a book over the limit is refused")
+
+    people = (actor, other, editor, viewer, member, twin_one)
+    def attack(who, address, expected, reason):
+        linked = source(who=who, timeout=50, **{**DAV_LOGIN, "url":address})
+        return source(expected, reason, who=who, timeout=50, operation="read", connection=linked["connection"], folder=address, page=0)
+    for kind in ("nested", "flat", "attributes"):
+        with ThreadPoolExecutor(len(people)) as pool:
+            for result in [pool.submit(attack, who, f"{site}bomb/{kind}/", 502, "IMPORT_SOURCE_INCOMPLETE") for who in people]:
+                result.result()
+    # The largest valid listings at once. The multiget then fails, so only listing and memory matter here.
+    with ThreadPoolExecutor(len(people)) as pool:
+        for result in [pool.submit(attack, who, f"{site}bomb/cards/", 502, "IMPORT_SOURCE_FAILED") for who in people]:
+            result.result()
+    linked = consent("google")
+    write("source-mode", "bomb")
+    answer = source(operation="read", connection=linked["connection"], folder="default", page=0, timeout=50)
+    write("source-mode", "")
+    assert answer == {"contacts":[], "skipped":["Unnamed (too large)"], "next":False}, answer
+    print("PASS six people reading hostile or very large replies at once leave Contacts running in 128 MiB")
+
+def carddav_hostile():
+    """The parser of the direct imports also reads requests to Contacts' own CardDAV server."""
+    from concurrent.futures import ThreadPoolExecutor
+    wait_for_contacts()
+    # Valid reports over 25,000 cards, so the parsed request stays in memory while the database works.
+    junk = [("<a>" * 13 + "</a>" * 13) * 300, "<a/>" * 3900, "<a a='' b='' c='' d='' e='' f='' g='' h=''/>" * 3900]
+    find = text_filter("NOTE", "no-such-note-anywhere")
+    with ThreadPoolExecutor(48) as pool:
+        # 503 is the database pool's limit. It bounds how many parsed requests are held at once.
+        answers = [pool.submit(device, "REPORT", "books/personal/", query(find).replace("</C:addressbook-query>", junk[i % 3] + "</C:addressbook-query>"),
+                               expected=(207, 400, 503), Depth="1", timeout=120) for i in range(144)]
+        for answer in answers:
+            answer.result()
+    device("REPORT", "books/personal/", query(find), Depth="1", timeout=30)
+    print("PASS 48 hostile CardDAV requests at once leave Contacts running in 128 MiB")
+
 def consent_error(provider, kind):
     return consent(provider, kind, expected=409)["code"]
 
@@ -1656,6 +1735,8 @@ if sys.argv[1] == "browser_fixture":
     wait_for_contacts()
     serve({"owner":("org-first", actor), "recipient":("org-first",editor),
            "unrelated":("org-first",other), "foreign":("org-second",foreign)}, token)
+elif sys.argv[1] == "library":
+    pass  # tests/source_fixture.py uses the functions above
 elif sys.argv[1] == "prepare":
     prepare()
 elif sys.argv[1] == "crud":
@@ -1680,7 +1761,7 @@ elif sys.argv[1] == "guided_import":
     guided_import()
 elif sys.argv[1] == "source_prepare":
     source_prepare(*sys.argv[2:])
-elif sys.argv[1] in ("settings_admin", "personal_book", "direct_import", "direct_import_restart", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
+elif sys.argv[1] in ("settings_admin", "personal_book", "direct_import", "direct_import_restart", "direct_import_complete", "carddav_hostile", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
         "carddav_options", "carddav_properties", "carddav_conditions", "carddav_preconditions", "carddav_vcard",
         "carddav_query", "carddav_copy_move", "carddav_expand", "carddav_acl", "carddav_adversarial"):
     globals()[sys.argv[1]]()
