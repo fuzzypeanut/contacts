@@ -29,6 +29,7 @@
   ] as const
   type Page = {items:Contact[]; nextCursor:string|null}
   let {context}: {context:Context} = $props()
+  const rowId = $props.id()
   type BookAccess = 'private'|'view'|'edit'
   type Book = {id:string; name:string; access:BookAccess; owned:boolean; revision:number; role:'owner'|'edit'|'view'}
   const preferredBook = 'org.fuzzypeanut.contacts.new-contact-book'
@@ -81,7 +82,10 @@
   let appliedSearch = $state('')
   let groupFilter = $state<string[]>([])
   let labelFilter = $state<string[]>([])
-  let mobileNav = $state(false)
+  // A source account's sign-in returns here. Show the import dialog, which is inside the navigation.
+  const importReturn = new URLSearchParams(window.location.search).has('state')
+  let mobileNav = $state(importReturn)
+  let managing = $state(importReturn)
   let appliedFilters = $state('')
   let selecting = $state(false)
   let selection = $state<{id:string;revision:number}[]>([])
@@ -472,7 +476,7 @@
         {#if readOnly}<p class="fp-subtle">View-only shared book</p>{/if}
         <TagPicker label="Groups" values={groupFilter} onchange={value => groupFilter=value} suggest={suggestGroups}/>
         <TagPicker label="Labels" values={labelFilter} onchange={value => labelFilter=value} suggest={suggestLabels}/>
-        <details class="management">
+        <details class="management" bind:open={managing}>
           <summary>Manage Contacts</summary>
           <div>
             {#if settings}
@@ -555,11 +559,12 @@
                   disabled={pending || (selection.length >= 100 && !selection.some(item => item.id === contact.id))}
                   onchange={event => selectContact(contact,event.currentTarget.checked)}>
               {/if}
-              <button class="contact-row" type="button" aria-label={contact.name} aria-current={mode === 'view' && selected?.id === contact.id ? 'true' : undefined}
+              <button class="contact-row" type="button"
+                aria-describedby={contact.email || contact.telephone ? rowId + '-' + contact.id : undefined} aria-current={mode === 'view' && selected?.id === contact.id ? 'true' : undefined}
                 onclick={() => void run(() => open(contact.id))} disabled={pending}>
                 <span class="avatar" aria-hidden="true">{initials(contact.name)}</span>
                 <span class="row-text"><strong>{contact.name}</strong>
-                  {#if contact.email || contact.telephone}<small>{contact.email || contact.telephone}</small>{/if}
+                  {#if contact.email || contact.telephone}<small id={rowId + '-' + contact.id} aria-hidden="true">{contact.email || contact.telephone}</small>{/if}
                 </span>
               </button>
             </li>

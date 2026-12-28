@@ -14,7 +14,7 @@ authorization=${FP_TEST_AUTHORIZATION_IMAGE:?Set FP_TEST_AUTHORIZATION_IMAGE, or
 contacts=${FP_TEST_CONTACTS_IMAGE:?Set FP_TEST_CONTACTS_IMAGE, or run bash tests/compat.sh}
 compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
 cleanup() {
-    docker rm -f "$project-browser-fixture" "$project-contacts" "$project-authorization" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-browser-fixture" "$project-contacts" "$project-source" "$project-authorization" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
@@ -74,8 +74,20 @@ SQL
     echo "PASS previous release $upgrade migrated and seeded retained books and contacts"
 fi
 migrate_contacts "$contacts"
-docker run -d --name "$project-contacts" --network "${project}_postgres" --network-alias client \
-    --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" -v "$root/client:/fixture:ro" "$contacts" >/dev/null
+# Synthetic Google, Microsoft and CardDAV sources (PRD 0055). The container waits for its certificate, which needs
+# the operator inputs that pin the providers' host names to this address.
+docker run -d --name "$project-source" --network "${project}_postgres" --network-alias unpinned.source.test --user 999:999 \
+    -v "$root/client:/fixture" -v "$PWD/tests:/tests:ro" "$python" \
+    sh -c 'until [ -s /fixture/source-ready ]; do sleep 0.2; done; exec python -B /tests/source_fixture.py' >/dev/null
+# The browser suite follows a sign-in back to its own Shell origin.
+source_origin=()
+if [[ "${FP_CONTACTS_SIGNED_BROWSER:-0}" == 1 ]]; then source_origin=(https://localhost:18443); fi
+fixture source_prepare "$(docker inspect "$project-source" --format "{{(index .NetworkSettings.Networks \"${project}_postgres\").IPAddress}}")" "${source_origin[@]}"
+# With the memory the package declares.
+docker run -d --memory 128m --memory-swap 128m --name "$project-contacts" --network "${project}_postgres" --network-alias client \
+    --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" -v "$root/client:/fixture:ro" \
+    -v "$root/client/contacts-migration.json:/run/fp/application/egress/contacts-migration.json:ro" \
+    -v "$root/client/contacts-migration-oauth:/run/fp/application/secrets/contacts-migration-oauth:ro" "$contacts" >/dev/null
 logs() { docker logs "$project-contacts"; docker logs "$project-authorization"; docker logs "$project-identity"; exit 1; }
 if [[ "${FP_CONTACTS_SIGNED_BROWSER:-0}" == 1 ]]; then
     source tests/signed-browser.sh
@@ -132,6 +144,33 @@ FROM contact_import i JOIN address_book b ON (i.organization,i.book_id)=(b.organ
 WHERE b.organization='org-first' AND b.name='Second migration';
 SQL
 echo 'PASS import receipts bind the editor, destination and outcome without recording rejected attempts as imports'
+fixture direct_import || logs
+docker restart "$project-contacts" >/dev/null
+fixture direct_import_restart || logs
+compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"
+    for table in contact_source_outcome contact_source_access; do
+        if psql -X -v ON_ERROR_STOP=1 -d fp_contacts -c "DELETE FROM $table" >/dev/null 2>&1; then exit 1; fi
+    done
+    psql -X -Atq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL' | grep -qx t
+SELECT bool_and(a.actor IN ('bffffa2f-48e8-4113-9d7c-d0c24c34b64e','46de3c9a-04d8-41ce-a54e-dde67e4dcbac') AND a.organization='org-first' AND destination ~ '^https://[a-z0-9.:]+$')
+    AND count(DISTINCT provider)=3 AND count(DISTINCT operation)=3
+    AND array_agg(DISTINCT outcome ORDER BY outcome) FILTER (WHERE outcome IS NOT NULL)=ARRAY['denied','failed','limited','refused','success']
+    AND count(*) FILTER (WHERE outcome IS NULL)=1
+FROM contact_source_access a LEFT JOIN contact_source_outcome o ON (o.organization,o.actor,o.access_id)=(a.organization,a.actor,a.id);
+SQL
+# No credential reaches the database or a log. Collect both first, so a failed command cannot look like a clean search.
+evidence=$(mktemp -d "${TMPDIR:-/tmp}/fp-contacts-evidence.XXXXXXXX")
+docker logs "$project-contacts" >"$evidence/contacts.log" 2>&1
+compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
+    pg_dump --data-only --inserts fp_contacts' >"$evidence/contacts.sql"
+grep -q 'INSERT INTO public.contact_source_access .*https://people.googleapis.com' "$evidence/contacts.sql"
+grep -q 'INSERT INTO public.contact_source_outcome ' "$evidence/contacts.sql"
+grep -q 'INSERT INTO public.contact .*Google One' "$evidence/contacts.sql"
+if grep -E 'fixture-secret|granted\.' "$evidence/contacts.log" "$evidence/contacts.sql"; then
+    echo 'FAIL a source credential was stored or logged'; exit 1
+fi
+rm -r -- "$evidence"
+echo 'PASS source access is journaled by person, destination and outcome, without credentials'
 fixture merge
 fixture suggestions
 fixture carddav
@@ -144,6 +183,20 @@ compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_m PGPASSWORD="$(cat /
 SELECT count(DISTINCT operation) FROM dav_mutation WHERE operation IN ('copy','move-from','move-to');
 SQL
 echo 'PASS CardDAV COPY and MOVE are journaled in each affected book'
+
+# PRD 0055: complete imports and bounded memory. Only org-second gets the large book, so the suites below keep their data.
+compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_m PGPASSWORD="$(cat /fixture/second-migration)"
+    psql -Xq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL'
+INSERT INTO address_book (organization,id,owner,name,access) VALUES
+    ('org-second','10000000-0000-4000-8000-00000000000a','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','Large source','private');
+INSERT INTO contact (organization,actor,id,name,email,telephone,book_id)
+SELECT 'org-second','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',gen_random_uuid(),'Large '||lpad(i::text,4,'0'),
+    'large'||i||'@example.invalid','','10000000-0000-4000-8000-00000000000a' FROM generate_series(1,1500) i;
+SQL
+fixture direct_import_complete || logs
+fixture carddav_hostile || logs
+[[ "$(docker inspect "$project-contacts" --format '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}')" == "true false 0" ]] || logs
+docker stats --no-stream --format 'Contacts holds {{.MemUsage}} after these imports' "$project-contacts"
 
 # PRD 0017 named address-book sharing.
 fixture sharing_manage || logs

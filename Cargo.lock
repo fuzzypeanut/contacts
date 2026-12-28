@@ -492,6 +492,7 @@ dependencies = [
  "icu_normalizer",
  "png",
  "quick-xml",
+ "reqwest",
  "ring",
  "rustls",
  "serde",
@@ -586,7 +587,7 @@ dependencies = [
 [[package]]
 name = "fuzzypeanut-sdk"
 version = "0.1.1"
-source = "git+https://github.com/fuzzypeanut/fuzzypeanut?rev=86a06ec2c400fe5d27645208909320ab81c4a02c#86a06ec2c400fe5d27645208909320ab81c4a02c"
+source = "git+https://github.com/fuzzypeanut/fuzzypeanut?rev=8250f10bafd58a64722a66952474b5c44505719a#8250f10bafd58a64722a66952474b5c44505719a"
 dependencies = [
  "reqwest",
  "serde",

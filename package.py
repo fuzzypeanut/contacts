@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 root, image, frontend, original_trust, *releases = sys.argv[1:]
-version = releases[0] if releases else "1.0.0-dev.30"
+version = releases[0] if releases else "1.0.0-dev.31"
 root = Path(root)
 operator = root / "operator"
 private = Path(os.environ.get("FP_PUBLISHER_KEY", root / "ca" / "calendar-publisher.key"))
@@ -76,7 +76,8 @@ manifest = {
                     "requests": [{"id": action, "optional": False}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 250, "memoryMiB": 128},
-                  "storage": {"database": True}, "migration": {"targetRevision": "0017", "mode": "expand"}}],
+                  "secretRefs": ["contacts-migration-oauth"], "egressProfiles": ["contacts-migration"],
+                  "storage": {"database": True}, "migration": {"targetRevision": "0018", "mode": "expand"}}],
     "registrations": {"routes": [{"id": "personal", "prefix": "/api/v1/plugins/" + plugin, "service": "api",
                                    "methods": ["GET", "POST", "PUT", "DELETE"], "permission": action,
                                    "contract": {"path": "/contacts.openapi.json", "digest": stage(api)}}],
