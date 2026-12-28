@@ -99,7 +99,7 @@ All on 2026-12-28, Linux AMD64:
 
 - [Contacts PR 19](https://github.com/fuzzypeanut/contacts/pull/19) with the direct imports, at `4c4758c`: every job passed, including the service and browser suites and [the installation](https://github.com/fuzzypeanut/contacts/actions/runs/52326351284/job/161855922713). There an administrator installed the signed release through the Registry and entered the OAuth input as `{}`. The installed release offered no direct import, because no source was approved.
 - [Platform PR 268](https://github.com/fuzzypeanut/fuzzypeanut/pull/268) at `8250f10`: [the Compose upgrade](https://github.com/fuzzypeanut/fuzzypeanut/actions/runs/52313448468/job/161789554251) and [Helm](https://github.com/fuzzypeanut/fuzzypeanut/actions/runs/52313448468/job/161813053570) passed. The Contacts there is an earlier release that only declares the inputs. The tests measure whether its workload can reach a source. They do not import anything.
-- [Contacts PR 23](https://github.com/fuzzypeanut/contacts/pull/23) limits how much of the service one organization can use and records the outcome of an interrupted operation. It is a separate change with its own evidence.
+- [Contacts PR 23](https://github.com/fuzzypeanut/contacts/pull/23) limits how much of the service one organization can use and drops a connection whose outcome could not be recorded. It is merged.
 
 #### Still open
 
