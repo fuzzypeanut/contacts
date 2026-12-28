@@ -187,6 +187,9 @@ try {
   const architecture = dialog.getByLabel('Architecture')
   if (await architecture.count()) await architecture.selectOption(plugin.architecture)
   await dialog.getByText(`${plugin.pluginId}.personal`, {exact: true}).waitFor({timeout: 120_000})
+  // PRD 0055: this release asks for the direct imports' network profile and OAuth clients. {} means no clients.
+  await dialog.getByText('contacts-migration', {exact: false}).first().waitFor()
+  await dialog.getByLabel('contacts-migration-oauth', {exact: true}).fill('{}')
   await dialog.getByLabel('Allow the signed frontend to run in the application Shell').check()
   await dialog.getByLabel(`Allow members to open ${plugin.name}`).check()
   await dialog.getByLabel('Group').selectOption('members')
@@ -200,6 +203,9 @@ try {
     await shell.screenshot({path: '/evidence/install.png'})
   }
   pass(`one confirmation installed ${plugin.pluginId} ${plugin.version} for ${plugin.architecture} from ${plugin.source}: fetched, verified, admitted, provisioned, enrolled and activated by the platform`)
+
+  assert.deepEqual(await call('GET', '/import-source'), {google: false, microsoft: false, carddav: []})
+  pass('the installed release offers no direct import until an operator approves a source')
 
   // PRD 0069 C-2: the platform's own settings page, through the administrative Gateway. This installation has one
   // organization, so its settings are the workspace defaults on the Server settings page.
