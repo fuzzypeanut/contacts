@@ -69,6 +69,5 @@ exactly what the owner-dev `package.py` builds. All steps are in `tools/release.
   sources path. The released Contacts must return the original creation receipt when the Gateway retries
   the same request, reject a changed request with that key, retain one contact with the same fields and revision,
   and mount in the workspace (`tests/install.sh`, `tests/install-browser.mjs`).
-- A `v*` tag would publish the image to GHCR, the source to GitHub Pages and a GitHub release. Nothing is
-  published before the official beta (PRD 0052 D-3): no tag, key, secret or Pages site exists yet. The release
-  skill (`.claude/skills/release/SKILL.md`) lists the owner's steps for then.
+
+**This repository publishes nothing.** The platform repository builds Contacts from the commit pinned in its [compat/suite.json](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/compat/suite.json), signs it and publishes it with the rest of the suite (platform [PRD 0095](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0095-stable-releases.md#one-release-path), R-1). A tag here starts no release, and this repository needs no release keys, secrets or Pages site.
