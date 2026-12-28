@@ -3,20 +3,25 @@ import {createHmac,randomUUID} from 'node:crypto'
 import {readFile} from 'node:fs/promises'
 import {chromium} from 'playwright-core'
 
-const origin = 'https://fp-app.localhost:18443'
+const fixture = process.argv.includes('--isolated')
+const origin = fixture ? 'https://localhost:18443' : 'https://fp-app.localhost:18443'
+const organization = fixture ? 'org-first' : 'owner-contacts'
 const evidence = process.env.FP_CONTACTS_SCREENSHOTS
 const browser = await chromium.launch({args:['--no-sandbox','--host-resolver-rules=MAP fp-app.localhost 127.0.0.1']})
 try {
-  const context = await browser.newContext({ignoreHTTPSErrors:true})
+  const context = await browser.newContext({ignoreHTTPSErrors:true,
+    extraHTTPHeaders:fixture ? {'X-Fixture-Account':'owner'} : undefined})
   const request = kind => readFile('/fixture/'+kind,'utf8')
-  const response = await context.request.post(origin+'/api/v1/auth/local/recover',{
-    headers:{Origin:origin},data:{login:await request('login'),password:await request('password'),code:(await request('recovery')).split('\n')[0]}
-  })
-  assert.equal(response.status(),200,'Synthetic account could not sign in')
+  if (!fixture) {
+    const response = await context.request.post(origin+'/api/v1/auth/local/recover',{
+      headers:{Origin:origin},data:{login:await request('login'),password:await request('password'),code:(await request('recovery')).split('\n')[0]}
+    })
+    assert.equal(response.status(),200,'Synthetic account could not sign in')
+  }
   const page = await context.newPage()
   const failures = []
   page.on('pageerror', error => failures.push(error.message))
-  await page.goto(origin+'/apps/owner-contacts/org.fuzzypeanut.contacts')
+  await page.goto(origin+'/apps/'+organization+'/org.fuzzypeanut.contacts')
   await page.getByRole('heading',{name:'Contacts',exact:true}).waitFor()
   await page.getByRole('region',{name:'Contact list'}).waitFor()
   const panes = await page.locator('.address-book').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' '))
@@ -89,7 +94,7 @@ try {
   }
   const newContact = page.getByRole('button',{name:'New contact',exact:true})
   assert.ok(await page.locator('.contacts-workspace').evaluate(el => parseFloat(getComputedStyle(el).paddingLeft) >= 12))
-  assert.ok(await newContact.evaluate(el => el.classList.contains('primary') && getComputedStyle(el).backgroundColor !== 'rgba(0, 0, 0, 0)'))
+  assert.ok(await newContact.evaluate(el => el.dataset.variant === 'primary' && getComputedStyle(el).backgroundColor !== 'rgba(0, 0, 0, 0)'))
   assert.equal(await page.getByRole('link',{name:'Contacts',exact:true}).locator('[data-icon]').getAttribute('data-icon'),'contacts')
   await page.getByRole('button',{name:'New contact',exact:true}).click()
   const png = await page.evaluate(() => {
@@ -151,8 +156,14 @@ try {
   await page.getByRole('heading',{name:'No matching contacts.'}).waitFor()
   await search.fill('fixture-work@example.invalid')
   await page.getByRole('button',{name:'Contacts Browser Fixture',exact:true}).waitFor()
+  // The list refreshes after a short delay and clears any selection, so wait for it before going on.
+  const refreshed = page.waitForResponse(response => {
+    const {pathname, searchParams} = new URL(response.url())
+    return pathname.endsWith('/contacts') && searchParams.get('q') === '' && searchParams.get('sort') === 'recent'
+  })
   await page.getByLabel('Sort by').selectOption('recent')
   await search.fill('')
+  assert.equal((await refreshed).status(),200)
   await page.getByRole('button',{name:'Contacts Browser Fixture',exact:true}).click()
   await page.getByText('+1 555 0102',{exact:true}).waitFor()
   assert.equal(await page.locator('html').getAttribute('data-theme'),'dark')
@@ -211,7 +222,7 @@ try {
   await page.getByLabel('Book name').fill('Fixture project book')
   await page.getByRole('button',{name:'Save address book',exact:true}).click()
   await page.getByText('Address book saved.',{exact:true}).waitFor()
-  const bookPicker = page.getByRole('combobox',{name:/^Address book/})
+  const bookPicker = page.getByRole('combobox',{name:'Address book',exact:true})
   await bookPicker.selectOption({label:'Personal address book'})
   await page.getByRole('button',{name:'New contact',exact:true}).waitFor()
   await bookPicker.selectOption({label:'Fixture project book'})
@@ -237,7 +248,7 @@ try {
   await page.getByRole('button',{name:'Imported Fixture',exact:true}).waitFor()
   const importedBook = await bookPicker.inputValue()
   const lookup = await context.request.get(origin+'/api/v1/plugins/org.fuzzypeanut.contacts/suggestions?'+
-    new URLSearchParams({book:importedBook,q:'imported@example.invalid'}),{headers:{'X-FP-Organization':'owner-contacts'}})
+    new URLSearchParams({book:importedBook,q:'imported@example.invalid'}),{headers:{'X-FP-Organization':organization}})
   assert.equal(lookup.status(),200)
   const addresses = (await lookup.json()).items
   assert.equal(addresses.length,1)
@@ -263,7 +274,7 @@ try {
   const path = origin+'/api/v1/plugins/org.fuzzypeanut.contacts/contacts?book='+encodeURIComponent(cs)
   for (const phone of ['+1 555 0121','+1 555 0122']) {
     const result = await context.request.post(path,{
-      headers:{Origin:origin,'X-FP-Organization':'owner-contacts','Idempotency-Key':crypto.randomUUID()},
+      headers:{Origin:origin,'X-FP-Organization':organization,'Idempotency-Key':crypto.randomUUID()},
       data:{name:'Fixture duplicate',email:'duplicate@example.invalid',telephone:phone}
     })
     assert.equal(result.status(),201)
@@ -279,7 +290,7 @@ try {
   await page.getByRole('button',{name:'Confirm deletion',exact:true}).click()
   await page.getByText('No contacts yet.',{exact:true}).waitFor()
   assert.equal(failures.length,0)
-  console.log('PASS Chromium opened the installed signed Contacts application, created, viewed, edited, reloaded and deleted a contact')
+  console.log('PASS Chromium opened signed Contacts, created, viewed, edited, reloaded and deleted a contact')
 } finally {
   await browser.close()
 }

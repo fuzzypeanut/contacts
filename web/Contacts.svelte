@@ -31,7 +31,41 @@
   let {context}: {context:Context} = $props()
   type BookAccess = 'private'|'view'|'edit'
   type Book = {id:string; name:string; access:BookAccess; owned:boolean; revision:number; role:'owner'|'edit'|'view'}
+  const preferredBook = 'org.fuzzypeanut.contacts.new-contact-book'
+  type Settings = {revision:number; values:Record<string,string>}
+  let settings = $state<Settings>()
+  let choice = $derived(settings?.values[preferredBook])
   let books = $state<Book[]>([])
+  let writable = $derived(books.filter(book => book.role !== 'view'))
+  let unavailable = $derived(!!choice && !writable.some(book => book.id === choice))
+  async function loadChoice() {
+    settings = await context.request<Settings>('/settings/personal')
+  }
+
+  async function saveChoice(id:string) {
+    if (!settings) return
+    try {
+      settings = await context.request<Settings>('/settings/personal', {
+        method:'PUT', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({revision:settings.revision, requestId:crypto.randomUUID(), values:{[preferredBook]:id || null}})
+      })
+      notice = 'Address book preference saved.'
+    } catch (error) {
+      await Promise.all([loadBooks(),loadChoice()])
+      throw error
+    }
+  }
+
+  async function newContact() {
+    const previous = bookId
+    await Promise.all([loadBooks(),loadChoice()])
+    const destination = choice ? (unavailable ? '' : choice) : readOnly ? '' : bookId
+    if (destination !== previous) await switchBook(destination)
+    if (unavailable) notice = 'Your preferred address book is unavailable. Using your personal address book.'
+    else if (choice) notice = 'Adding to ' + activeBook?.name + '.'
+    mobileNav = false
+    await form(true)
+  }
   let bookId = $state('')
   let activeBook = $derived(books.find(book => book.id === bookId))
   let readOnly = $derived(activeBook?.role === 'view')
@@ -117,7 +151,15 @@
     await filter()
   }
 
-  function changeBook(book?:Book) {
+  const sharingSetting = 'org.fuzzypeanut.contacts.organization-sharing'
+  type Sharing = {value:boolean; source:'server'|'organization'|null; locked:boolean}
+  let sharing = $state<Sharing|null>(null)
+  async function loadSharing() {
+    const effective = await context.request<{values:Record<string,Sharing|null>}>('/settings/effective')
+    sharing = effective.values[sharingSetting]
+  }
+  async function changeBook(book?:Book) {
+    await loadSharing()
     editingBook = book
     bookName = book?.name ?? ''
     bookAccess = book?.access ?? 'private'
@@ -156,6 +198,12 @@
       if (!context.signal.aborted) {
         const status = typeof reason === 'object' && reason ? Reflect.get(reason,'status') : undefined
         const code = typeof reason === 'object' && reason ? Reflect.get(reason,'code') : undefined
+        // The policy changed while the dialog was open. Refresh it so the choices match.
+        if (code === 'ORGANIZATION_SHARING_OFF') {
+          await loadSharing().catch(() => undefined)
+          error = 'Sharing with the whole organization is turned off. Choose another access level.'
+          return
+        }
         // Access to the selected book may have changed since it was loaded.
         if ((status === 403 || status === 404) && await recoverSelection().catch(() => false)) return
         error = code === 'BOOK_NOT_EMPTY' ? 'Move or delete the contacts in this address book before deleting it.' :
@@ -343,14 +391,14 @@
     return name.trim().split(/\s+/u).slice(0,2).map(word => Array.from(word)[0]).join('').toLocaleUpperCase()
   }
 
-  onMount(() => { void run(async () => { await loadBooks(); await filter() }) })
+  onMount(() => { void run(async () => { await loadBooks(); await filter(); await loadChoice() }) })
 </script>
 
 <div class="fp-page contacts-workspace">
   <PageHeader title="Contacts">
     {#snippet actions()}
       <div class="fp-toolbar primary-toolbar" role="group" aria-label="Contacts actions">
-      {#if !readOnly}<Button primary onclick={() => {mobileNav=false; void form(true)}} disabled={pending}>New contact</Button>{/if}
+      {#if !readOnly || (choice && !unavailable)}<Button primary onclick={() => void run(newContact)} disabled={pending}>New contact</Button>{/if}
       {#if loaded}
         <label class="search-control">Search contacts
           <input class="fp-input" type="search" bind:value={search} maxlength="160" placeholder="Name, email or phone" oninput={() => {mobileNav=false; if (mode === 'view') void back(false)}}>
@@ -367,10 +415,13 @@
       <label>Who can access this book?
         <select bind:value={bookAccess}>
           <option value="private">Only me</option>
-          <option value="view">Organization members with Contacts access can view</option>
-          <option value="edit">Organization members with Contacts access can edit</option>
+          <option value="view" disabled={sharing?.value === false && (!editingBook || editingBook.access === 'private')}>Organization members with Contacts access can view</option>
+          <option value="edit" disabled={sharing?.value === false && editingBook?.access !== 'edit'}>Organization members with Contacts access can edit</option>
         </select>
       </label>
+      {#if sharing}
+        <p>Organization-wide sharing is {sharing.value ? 'on' : 'off'} {sharing.source ? `in ${sharing.source} settings` : 'by default'}.{sharing.locked ? ' The server has locked this setting.' : ''}</p>
+      {/if}
       <div class="fp-actions"><Button primary type="submit" disabled={pending}>Save address book</Button></div>
     </form>
   </Dialog>
@@ -424,9 +475,23 @@
         <details class="management">
           <summary>Manage Contacts</summary>
           <div>
-            <Button onclick={() => changeBook()} disabled={pending}>New address book</Button>
+            {#if settings}
+              <label>Address book for new contacts
+                <select value={choice ?? ''} disabled={pending} onchange={event => {
+                  const id = event.currentTarget.value
+                  event.currentTarget.value = choice ?? ''
+                  void run(() => saveChoice(id))
+                }}>
+                  <option value="">Current address book</option>
+                  {#if unavailable}<option value={choice} disabled>Unavailable address book</option>{/if}
+                  {#each writable as book (book.id)}<option value={book.id}>{book.name}</option>{/each}
+                </select>
+              </label>
+              {#if unavailable}<p>New contacts will use your personal address book until you choose another.</p>{/if}
+            {/if}
+            <Button onclick={() => void run(() => changeBook())} disabled={pending}>New address book</Button>
             {#if activeBook?.role === 'owner'}
-              <Button onclick={() => changeBook(activeBook)} disabled={pending}>Book settings</Button>
+              <Button onclick={() => void run(() => changeBook(activeBook))} disabled={pending}>Book settings</Button>
               <Button onclick={() => sharingDialog = true} disabled={pending}>Share address book</Button>
               <Button onclick={() => deleteBookDialog = true} disabled={pending}>Delete address book</Button>
             {/if}

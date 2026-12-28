@@ -62,7 +62,8 @@ def prepare():
     workload = "fp.workload." + "0"*64
     write("trust", {"fixture-issuer": {"public_key_file":"/run/fp/issuer.pub","scopes":["authorization:check"]},
         workload: {"public_key_file":"/run/fp/readiness.pub","scopes":["authorization:sharing-directory"]}})
-    write("ceiling", {"allow":[action]})
+    admin_actions = ["platform.settings.server.manage","platform.settings.organization.manage","platform.settings.diagnose"]
+    write("ceiling", {"allow":[action,*admin_actions]})
     # The same actor has the same route permission in every organization. Only org-first has the sharing accounts.
     def policy(org, accounts):
         return dict(organization={"allow":[action]}, groups={},
@@ -71,6 +72,12 @@ def prepare():
     write("policy-org-second", policy("org-second", (actor, other, editor, foreign)))
     write("policy-org-legacy", policy("org-legacy", (actor, other)))
     first = policy("org-first", first_org)
+    first["organization"]["allow"].extend(admin_actions)
+    first["members"][actor]["scopes"]["allow"].extend(admin_actions)
+    org_resource = dict(organizationId="org-first", owner="fp.authorization", type="platform.organization",
+                        id="org-first", capabilityVersion="1.0.0")
+    first["entitlements"].extend(dict(actorId=actor,action=name,effect="allow",resource=org_resource)
+                                 for name in admin_actions)
     first["groups"][team] = {}
     first["members"][member]["groupIds"] = [team]
     first["sharing_directory"] = {"visibleAccounts": list(first_org), "visibleGroups": {team: "Contacts team"}}
@@ -111,10 +118,11 @@ def token(org, who, **extra):
         signed = run("openssl","pkeyutl","-sign","-rawin","-inkey","issuer.pem","-in",message.name)
     return payload + "." + encoded(signed)
 
-def request(method="GET", id=None, fields=None, revision=None, key=None, org="org-first", who=actor, expected=200, params=None, path="contacts", bearer=None, started=None):
+def request(method="GET", id=None, fields=None, revision=None, key=None, org="org-first", who=actor, expected=200, params=None, path="contacts", bearer=None, started=None, extra_headers=None):
     tls = ssl.create_default_context(cafile=root/"ca.crt")
     tls.load_cert_chain(root/"tls.crt",root/"tls.key")
     headers = {"Authorization":"Bearer "+(bearer or token(org, who)),"Content-Type":"application/json"}
+    headers.update(extra_headers or {})
     if method != "GET":
         headers["Idempotency-Key"] = key or str(uuid4())
     if revision is not None:
@@ -131,7 +139,13 @@ def request(method="GET", id=None, fields=None, revision=None, key=None, org="or
         answer = error
     with answer:
         assert answer.status == expected, (method, answer.status, expected)
-        return json.load(answer)
+        body = json.load(answer)
+    # tests/settings_wire.py checks these exchanges against the platform's settings v1 contract. The optional
+    # projections requested by header are not part of the pinned contract.
+    if path.startswith("settings/") and expected in (200, 409) and not extra_headers:
+        with open(root/"settings-wire.jsonl","a") as wire:
+            wire.write(json.dumps(dict(method=method.lower(), path=path, status=expected, request=fields, response=body))+"\n")
+    return body
 
 def wait_for_contacts():
     for _ in range(30):
@@ -383,6 +397,140 @@ def suggestions():
     request(path="suggestions",params={**scope,"q":"recipient"},who=other,expected=404)
     print("PASS recipient suggestion data minimization, scope denial and sharing revocation")
 
+def settings_admin():
+    setting = "org.fuzzypeanut.contacts.organization-sharing"
+    book_setting = "org.fuzzypeanut.contacts.new-contact-book"
+    server, organization = "settings/server", "settings/organization"
+    def admin(path, fields=None, expected=200, who=actor, headers=None):
+        return request("PUT" if fields else "GET", path=path, fields=fields, expected=expected, who=who,
+                       bearer=token("org-first",who,delegated_by="admin-gateway"), extra_headers=headers)
+    def change(value, revision=0, locked=False):
+        layer = {"value":value,"locked":locked} if value is not None else None
+        return {"requestId":str(uuid4()), "revision":revision, "values":{setting:layer}}
+    def create(access, expected=201):
+        book = request("POST", path="books", fields={"name":"Sharing fixture", "access":access}, expected=expected)
+        if expected == 403:
+            assert book["code"] == "ORGANIZATION_SHARING_OFF", book
+        return book
+    def effective():
+        return request(path="settings/effective")["values"][setting]
+    diagnose = "settings/diagnosis/" + editor
+    count = "books/organization-count"
+    for path in (server, organization, diagnose, count):
+        request(path=path, expected=403)
+        admin(path, expected=403, who=other)
+    admin("settings/diagnosis/" + foreign, expected=403)
+    assert admin(server) == admin(organization) == {"revision":0, "values":{}}
+    # No level has set it: the built-in default, with no source, in both effective and diagnostic responses.
+    default = {"value":True,"source":None,"locked":False}
+    assert effective() == default
+    assert admin(diagnose) == {"values":{book_setting:{"private":True,"set":False}, setting:default}}
+    before = admin(count)["count"]
+    retained = create("view")
+    private = create("private")
+    off = change(False)
+    assert admin(server, off)["revision"] == 1
+    assert admin(server, change(True), 409) == {"code":"STALE_REVISION"}
+    request("PUT", path=server, fields=off, expected=403)
+    create("edit", 403)
+    request("PUT",private["id"],{"name":"Changed","access":"view"},revision=1,path="books",expected=403)
+    assert admin(count)["count"] == before + 1
+    metadata = {"X-FP-Include-Inherited":"server","X-FP-Include-Shared-Books":"count"}
+    assert admin(organization,headers=metadata) == {"revision":0, "values":{}, "existingSharedBooks":before+1,
+        "inherited":{setting:{"value":False,"locked":False}}}
+    assert admin(organization) == {"revision":0, "values":{}}
+    assert admin(server,headers=metadata) == admin(server)
+    admin(organization,who=other,headers=metadata,expected=403)
+    assert visible(other)[retained["id"]]["role"] == "view"
+    request("PUT",retained["id"],{"name":"Retained","access":"view"},revision=1,path="books")
+    request("PUT",retained["id"],{"name":"Retained","access":"edit"},revision=2,path="books",expected=403)
+    admin(organization, change(True,locked=True), 400)
+    assert admin(organization, change(True), headers=metadata) == {"revision":1,"values":{setting:{"value":True,"locked":False}}}
+    assert effective() == {"value":True,"source":"organization","locked":False}
+    # The server value applies to every organization, the organization value only to its own.
+    assert request(path="settings/effective",org="org-second")["values"][setting] == \
+        {"value":False,"source":"server","locked":False}
+    shared = create("edit")
+    admin(server,change(False,1,True))
+    assert admin(server,off)["revision"] == 1
+    admin(organization,change(True,1),403)
+    create("view",403)
+    assert visible(other)[shared["id"]]["role"] == "edit"
+    # Unlocking applies the organization's stored value again.
+    admin(server,change(False,2))
+    assert effective() == {"value":True,"source":"organization","locked":False}
+    request("DELETE", create("view")["id"], revision=1, path="books")
+    admin(server,change(True,3))
+    admin(organization,change(False,1))
+    create("view",403)
+    admin(server,change(True,4,True))
+    assert effective() == {"value":True,"source":"server","locked":True}
+    last = create("view")
+    admin(server,change(True,5))
+    assert effective() == {"value":False,"source":"organization","locked":False}
+    create("view",403)
+    admin(server,change(None,6))
+    create("view",403)
+    secret = request("POST",path="books",who=editor,fields={"name":"Private choice","access":"private"},expected=201)
+    def choose(book):
+        revision = request(path="settings/personal",who=editor)["revision"]
+        request("PUT",path="settings/personal",who=editor,fields={"revision":revision,"requestId":str(uuid4()),
+            "values":{book_setting:book}})
+    choose(secret["id"])
+    assert admin(diagnose) == {"values":{book_setting:{"private":True,"set":True},
+        setting:{"value":False,"locked":False,"source":"organization"}}}
+    choose(None)
+    assert admin(diagnose)["values"][book_setting] == {"private":True,"set":False}
+    admin(organization,change(None,2))
+    assert effective() == default and admin(diagnose)["values"][setting] == default
+    for book in (shared, last, private, retained):
+        request("DELETE", book["id"], revision=2 if book==retained else 1, path="books")
+    request("DELETE",secret["id"], revision=1, path="books",who=editor)
+    print("PASS server and organization overrides, lock restoration, retained shares, admin permissions and private diagnosis")
+
+
+def personal_book():
+    personal = "settings/personal"
+    setting = "org.fuzzypeanut.contacts.new-contact-book"
+    def write(value, revision=0):
+        return {"revision":revision, "requestId":str(uuid4()), "values":{setting:value}}
+    def save(fields, expected=200):
+        return request("PUT", path=personal, fields=fields, who=editor, expected=expected)
+    def effective():
+        return request(path="settings/effective", who=editor)["values"][setting]
+
+    empty = {"revision":0, "values":{}}
+    assert request(path=personal, who=editor) == empty and effective() is None
+    book = request("POST", fields={"name":"Preferred destination","access":"private"}, path="books", expected=201)
+    target = book["id"]
+    choose = write(target)
+    save(choose, 403)
+    save(write("unknown"), 400)
+    save({**choose,"values":{}}, 400)
+    save({**choose,"values":{"unknown":target}}, 400)
+    save({**choose,"values":{setting:False}}, 400)
+    share(target, 0, granteeId=editor, role="edit")
+    chosen = {"revision":1,"values":{setting:target}}
+    assert save(choose) == chosen and request(path=personal, who=editor) == chosen
+    assert effective() == {"value":target, "source":"personal"}
+    assert request(path=personal) == empty
+    assert request(path=personal, who=editor, org="org-second") == empty
+    assert save(write(None), 409) == {"code":"STALE_REVISION"}
+    assert save({**choose,"values":{setting:None}},409) == {"code":"REQUEST_ID_REUSED"}
+    assert save(write(None,1)) == {"revision":2, "values":{}}
+    assert save(choose) == chosen and effective() is None
+    again = write(target,2)
+    assert save(again)["revision"] == 3
+    share(target, 1, granteeId=editor, role="view")
+    assert effective() is None
+    save(again,403)
+    request("DELETE", id=target, path="books", revision=book["revision"])
+    assert effective() is None
+    save(again,403)
+    assert save(write(None,3)) == {"revision":4,"values":{}}
+    print("PASS personal book scoping, replay, revoked access, deletion fallback and reset")
+
+
 def guided_import():
     book = request("POST", fields={"name":"Migration fixture","access":"private"}, path="books", expected=201)
     csv_scope = {"book":book["id"],"format":"csv"}
@@ -632,6 +780,13 @@ def legacy_books():
     preview = get(method="POST", path="import", params={"book":private, "format":"vcard"},
                   fields={"text":card("legacy-source", "Changed legacy source")})
     assert preview["knownSources"] == 1 and preview["rows"][0]["sourceChanged"] is None
+    # Sharing stays allowed after the upgrade: no setting is stored and a member can still share a book.
+    assert get(path="settings/effective")["values"] == {"org.fuzzypeanut.contacts.new-contact-book":None,
+                                                        "org.fuzzypeanut.contacts.organization-sharing":
+                                                            {"value":True,"source":None,"locked":False}}
+    shared = get(method="POST", path="books", fields={"name":"Shared after upgrade","access":"view"}, expected=201)
+    assert shared["access"] == "view"
+    get(method="DELETE", id=shared["id"], path="books", revision=1)
     fields = dict(name="Retained edit", email="", telephone="")
     get(method="POST", fields=fields, params={"book":readers}, who=other, expected=403)
     created = get(method="POST", fields=fields, params={"book":editors}, who=other, expected=201)
@@ -1280,7 +1435,12 @@ def carddav_adversarial():
     assert not responses(body) and elapsed < 10, elapsed
     print(f"PASS CardDAV adversarial parser, report and filter budgets; unindexed text-match over 25,000 contacts took {elapsed:.2f}s")
 
-if sys.argv[1] == "prepare":
+if sys.argv[1] == "browser_fixture":
+    from browser_fixture import serve
+    wait_for_contacts()
+    serve({"owner":("org-first", actor), "recipient":("org-first",editor),
+           "unrelated":("org-first",other), "foreign":("org-second",foreign)}, token)
+elif sys.argv[1] == "prepare":
     prepare()
 elif sys.argv[1] == "crud":
     test()
@@ -1302,7 +1462,7 @@ elif sys.argv[1] == "gallery":
     gallery()
 elif sys.argv[1] == "guided_import":
     guided_import()
-elif sys.argv[1] in ("legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
+elif sys.argv[1] in ("settings_admin", "personal_book", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
         "carddav_options", "carddav_properties", "carddav_conditions", "carddav_preconditions", "carddav_vcard",
         "carddav_query", "carddav_copy_move", "carddav_expand", "carddav_acl", "carddav_adversarial"):
     globals()[sys.argv[1]]()

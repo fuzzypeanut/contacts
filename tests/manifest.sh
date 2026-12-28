@@ -19,7 +19,7 @@ docker run --rm --network bridge -v "$PWD:/contacts:ro" -v "$platform/contracts:
     # The release manifest (plugin.json, signed by tools/package.py) must declare exactly what the owner-dev
     # package.py builds; only the image repository and the signature differ.
     python -B /contacts/tools/package.py package --image "ghcr.io/fuzzypeanut/contacts@sha256:$digest" \
-        --frontend /dist/main.js --version 1.0.0-dev.29 --key "$work/ca/calendar-publisher.key" \
+        --frontend /dist/main.js --version 1.0.0-dev.30 --key "$work/ca/calendar-publisher.key" \
         --key-id org.fuzzypeanut.fixture-key --out "$work/release"
     openssl pkey -in "$work/ca/calendar-publisher.key" -pubout -out "$work/publisher.pem"
     python -B /contacts/tools/package.py verify --package "$work/release" --public-key "$work/publisher.pem"
@@ -43,6 +43,23 @@ for candidate in (manifest, release):
 assert manifest["publisher"] == "org.fuzzypeanut" and manifest["id"].startswith("org.fuzzypeanut.") \
     and "org.example" not in json.dumps(manifest), (manifest["publisher"], manifest["id"])  # PRD 0040 R-12
 print("PASS both signed Contacts manifests validate against the platform manifest schema")
+assert [(s["id"], s["levels"], s["type"], s.get("rule"), s.get("private", False)) for s in manifest["settings"]] == [
+    ("org.fuzzypeanut.contacts.organization-sharing", ["server", "organization"], "boolean", "override", False),
+    ("org.fuzzypeanut.contacts.new-contact-book", ["personal"], "text", None, True),
+]
+assert manifest["settings"][1]["referenceType"] == "org.fuzzypeanut.contacts.address-book"
+settings = json.load(open("/contracts/settings/v1.openapi.json"))
+paths = json.load(open("/contacts/contacts.openapi.json"))["paths"]
+prefix = manifest["registrations"]["routes"][0]["prefix"].rstrip("/")
+for path, operations in settings["paths"].items():
+    # The diagnostic test route exists only for a setting that declares a test. Contacts declares none.
+    if path.startswith("/settings/diagnosis/{member}/test/"):
+        assert not any("test" in setting for setting in manifest["settings"])
+        continue
+    assert set(paths[prefix + path]) == set(operations)
+    for verb, operation in operations.items():
+        assert operation["operationId"] == paths[prefix + path][verb]["operationId"]
+print("PASS Contacts declares organization sharing and the private personal book in both packages")
 assert manifest["dependencies"] == [], manifest["dependencies"]
 route = manifest["registrations"]["routes"][0]
 provided = {c["id"]: c for c in manifest["capabilities"]["provided"]}

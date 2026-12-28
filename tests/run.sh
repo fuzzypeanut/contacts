@@ -14,7 +14,7 @@ authorization=${FP_TEST_AUTHORIZATION_IMAGE:?Set FP_TEST_AUTHORIZATION_IMAGE, or
 contacts=${FP_TEST_CONTACTS_IMAGE:?Set FP_TEST_CONTACTS_IMAGE, or run bash tests/compat.sh}
 compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
 cleanup() {
-    docker rm -f "$project-contacts" "$project-authorization" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-browser-fixture" "$project-contacts" "$project-authorization" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
@@ -48,6 +48,7 @@ docker run -d --name "$project-authorization" --network "${project}_postgres" --
     -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
     -e FP_SHARING_IDENTITY_CA_FILE=/run/fp/ca.crt -e FP_SHARING_IDENTITY_KEY_FILE=/run/fp/sharing-identity.key \
     -e FP_SHARING_CURSOR_KEY_FILE=/run/fp/sharing-cursor.key -e FP_GROUP_CHECK_POLICY_FILE=/run/fp/group-admission.json \
+    -e FP_DELEGATION_ISSUER=fixture-issuer -e FP_SETTINGS_GATEWAY_ISSUER=admin-gateway -e FP_SETTINGS_ADMIN_ORGANIZATION=org-first \
     -e FP_WORKLOAD_TRUST_FILE=/run/fp/trust -e FP_INSTALLATION_CEILING_FILE=/run/fp/ceiling "$authorization" >/dev/null
 migrate_contacts() {
     docker run --rm --network "${project}_postgres" -v "$root/client:/fixture:ro" \
@@ -76,6 +77,10 @@ migrate_contacts "$contacts"
 docker run -d --name "$project-contacts" --network "${project}_postgres" --network-alias client \
     --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" -v "$root/client:/fixture:ro" "$contacts" >/dev/null
 logs() { docker logs "$project-contacts"; docker logs "$project-authorization"; docker logs "$project-identity"; exit 1; }
+if [[ "${FP_CONTACTS_SIGNED_BROWSER:-0}" == 1 ]]; then
+    source tests/signed-browser.sh
+    exit 0
+fi
 fixture crud || { docker logs "$project-contacts"; docker logs "$project-authorization"; exit 1; }
 docker restart "$project-contacts" >/dev/null
 fixture persisted
@@ -99,6 +104,24 @@ fixture browsing
 fixture books
 fixture bulk
 fixture exchange
+fixture personal_book
+fixture settings_admin
+docker run --rm --network bridge -v "$root/client/settings-wire.jsonl:/wire.jsonl:ro" -v "$PWD/tests:/tests:ro" \
+    -v "$platform/contracts:/contracts:ro" "$python" sh -ec '
+    pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /tests/manifest-requirements.lock >/dev/null
+    python -B /tests/settings_wire.py /contracts/settings/v1.openapi.json /wire.jsonl'
+compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"
+    psql -X -Atq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL' | grep -qx t
+SELECT count(*)=4 AND bool_and(
+    actor='bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
+    AND member='5b0a6f8e-1c2d-4e3f-8a9b-0c1d2e3f4a51'
+    AND organization='org-first')
+    AND NOT has_table_privilege(current_user,'contact_settings_diagnosis','UPDATE, DELETE')
+    AND NOT has_table_privilege(current_user,'contact_sharing_mutation','UPDATE, DELETE')
+    AND NOT has_table_privilege(current_user,'contact_personal_book_mutation','UPDATE, DELETE')
+FROM contact_settings_diagnosis;
+SQL
+echo 'PASS only successful diagnosis reads are journaled and the runtime cannot change journal records'
 fixture guided_import
 # Only the original import and the changed-source no-op should create receipts.
 compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_r PGPASSWORD="$(cat /fixture/second-runtime)"

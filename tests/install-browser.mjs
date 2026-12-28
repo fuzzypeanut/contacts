@@ -4,10 +4,13 @@
 // release under test, the way an operator moves to this repository's releases. With /state/install.json (the
 // test-only values tools/release.sh dry-run wrote):
 //   1. in the workspace Shell, a contact is stored through the installed Contacts;
-//   2. in the Administrative Shell, Contacts is disabled and uninstalled with its data retained;
+//   2. in the Administrative Shell, Calendar, which requires Contacts, and then Contacts are disabled and uninstalled
+//      with their data retained;
 //   3. the release's local directory source is added, trusted by its index key fingerprint;
 //   4. the publisher key is trusted for the org.fuzzypeanut namespace, by its fingerprint;
-//   5. Contacts is installed from that source with one confirmation, allowing members to use it.
+//   5. Contacts is installed from that source with one confirmation, allowing members to use it;
+//   6. the Server settings page shows how many address books are shared with the organization, and turns that
+//      sharing off and on again through the administrative Gateway (PRD 0069 C-2).
 // Then, in the workspace Shell: the Contacts route answers through the Gateway, the retained contact is there, a new
 // one is stored, and the signed module mounts and lists the contact.
 import assert from 'node:assert/strict'
@@ -87,53 +90,60 @@ try {
   if (await organizations.count()) await organizations.selectOption(organization)
 
   // Disable, then uninstall with the data retained, in Manage plugins (as the platform's reinstall phase does).
-  await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
-  await shell.getByRole('button', {name: `Disable ${plugin.name}`, exact: true}).click()
-  await shell.getByRole('dialog', {name: 'Disable plugin'}).getByRole('button', {name: 'Confirm plugin disablement'}).click()
-  await shell.getByText(`Disabled ${plugin.name}.`, {exact: true}).waitFor()
-  await shell.getByRole('button', {name: `Uninstall ${plugin.pluginId}`, exact: true}).click()
-  const uninstallDialog = shell.getByRole('dialog', {name: 'Uninstall plugin and keep its data'})
-  const uncertain = uninstallDialog.getByText('Uninstall could not be confirmed. Retry to check the same request.', {exact: true})
-  const rejected = shell.getByText('Uninstall was rejected. Review the current plugin status.', {exact: true})
-  async function confirmUninstall() {
-    const [request] = await Promise.all([
-      shell.waitForRequest(r => r.method() === 'PUT' && r.url() === `${admin}/api/v1/admin/plugins/uninstall`),
-      uninstallDialog.getByRole('button', {name: 'Confirm uninstall', exact: true}).click()
-    ])
-    const headers = request.headers()
-    assert.equal(headers['x-fp-organization'], organization)
-    assert.deepEqual(request.postDataJSON(), {pluginId: plugin.pluginId})
-    assert.ok(headers['idempotency-key'] && headers['if-match'])
-    return {key: headers['idempotency-key'], generation: headers['if-match']}
+  async function uninstall(id, name) {
+    // Coming from another view loads the current generation, which the previous uninstall changed.
+    await nav.getByRole('button', {name: 'Available plugins', exact: true}).click()
+    await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
+    await shell.getByRole('button', {name: `Disable ${name}`, exact: true}).click()
+    await shell.getByRole('dialog', {name: 'Disable plugin'}).getByRole('button', {name: 'Confirm plugin disablement'}).click()
+    await shell.getByText(`Disabled ${name}.`, {exact: true}).waitFor()
+    await shell.getByRole('button', {name: `Uninstall ${id}`, exact: true}).click()
+    const uninstallDialog = shell.getByRole('dialog', {name: 'Uninstall plugin and keep its data'})
+    const uncertain = uninstallDialog.getByText('Uninstall could not be confirmed. Retry to check the same request.', {exact: true})
+    const rejected = shell.getByText('Uninstall was rejected. Review the current plugin status.', {exact: true})
+    async function confirmUninstall() {
+      const [request] = await Promise.all([
+        shell.waitForRequest(r => r.method() === 'PUT' && r.url() === `${admin}/api/v1/admin/plugins/uninstall`),
+        uninstallDialog.getByRole('button', {name: 'Confirm uninstall', exact: true}).click()
+      ])
+      const headers = request.headers()
+      assert.equal(headers['x-fp-organization'], organization)
+      assert.deepEqual(request.postDataJSON(), {pluginId: id})
+      assert.ok(headers['idempotency-key'] && headers['if-match'])
+      return {key: headers['idempotency-key'], generation: headers['if-match']}
+    }
+    const original = await confirmUninstall()
+    let retried = false
+    // Until the controller has removed the workload, the Registry reports the cleanup as pending. A view that did not
+    // load is opened again.
+    const uninstalled = shell.getByRole('table', {name: 'Disabled and uninstalled plugins'}).getByRole('row').filter({hasText: id})
+    const deadline = Date.now() + 600_000
+    while (!await uninstalled.getByText('Uninstalled, data retained', {exact: true}).count()) {
+      if (Date.now() >= deadline) {
+        await shell.screenshot({path: '/evidence/uninstall.png'})
+        throw new Error(name + ' was not uninstalled. Manage plugins shows: ' + await shell.locator('body').innerText())
+      }
+      await new Promise(resolve => setTimeout(resolve, 3000))
+      assert.equal(await rejected.isVisible(), false, 'uninstall rejected')
+      if (await uncertain.isVisible()) {
+        // Only the still-open dialog holds the command whose acknowledgement was lost.
+        assert.equal(retried, false, 'uninstall still unconfirmed after replay')
+        retried = true
+        assert.deepEqual(await confirmUninstall(), original, 'uninstall retry changed the key or generation')
+        console.log('NOTE Replayed the original uninstall request after an unconfirmed response.')
+        continue
+      }
+      const check = uninstalled.getByRole('button', {name: `Check uninstall for ${id}`, exact: true})
+      if (await check.count()) await check.click()
+      else if (!await uninstalled.count()) {
+        await nav.getByRole('button', {name: 'Available plugins', exact: true}).click()
+        await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
+      }
+    }
   }
-  const original = await confirmUninstall()
-  let retried = false
-  // Until the controller has removed the workload, the Registry reports the cleanup as pending. A view that did not
-  // load is opened again.
-  const uninstalled = shell.getByRole('table', {name: 'Disabled and uninstalled plugins'}).getByRole('row').filter({hasText: plugin.pluginId})
-  const deadline = Date.now() + 600_000
-  while (!await uninstalled.getByText('Uninstalled, data retained', {exact: true}).count()) {
-    if (Date.now() >= deadline) {
-      await shell.screenshot({path: '/evidence/uninstall.png'})
-      throw new Error('Contacts was not uninstalled. Manage plugins shows: ' + await shell.locator('body').innerText())
-    }
-    await new Promise(resolve => setTimeout(resolve, 3000))
-    assert.equal(await rejected.isVisible(), false, 'uninstall rejected')
-    if (await uncertain.isVisible()) {
-      // Only the still-open dialog holds the command whose acknowledgement was lost.
-      assert.equal(retried, false, 'uninstall still unconfirmed after replay')
-      retried = true
-      assert.deepEqual(await confirmUninstall(), original, 'uninstall retry changed the key or generation')
-      console.log('NOTE Replayed the original uninstall request after an unconfirmed response.')
-      continue
-    }
-    const check = uninstalled.getByRole('button', {name: `Check uninstall for ${plugin.pluginId}`, exact: true})
-    if (await check.count()) await check.click()
-    else if (!await uninstalled.count()) {
-      await nav.getByRole('button', {name: 'Available plugins', exact: true}).click()
-      await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
-    }
-  }
+  // Calendar requires Contacts, and the platform keeps a required plugin installed. An operator removes Calendar first.
+  await uninstall('org.fuzzypeanut.calendar', 'Calendar')
+  await uninstall(plugin.pluginId, plugin.name)
   assert.notEqual((await request('GET', `/contacts?id=${receipt.id}`)).status(), 200, 'the uninstalled Contacts still answered')
   pass('the platform-built Contacts was disabled and uninstalled with its data retained, and its route stopped answering')
 
@@ -190,6 +200,36 @@ try {
     await shell.screenshot({path: '/evidence/install.png'})
   }
   pass(`one confirmation installed ${plugin.pluginId} ${plugin.version} for ${plugin.architecture} from ${plugin.source}: fetched, verified, admitted, provisioned, enrolled and activated by the platform`)
+
+  // PRD 0069 C-2: the platform's own settings page, through the administrative Gateway. This installation has one
+  // organization, so its settings are the workspace defaults on the Server settings page.
+  const shared = await call('POST', '/books', {name: 'Shared fixture', access: 'view'}, 201)
+  const defaults = shell.getByRole('region', {name: 'Workspace application defaults', exact: true})
+    .getByRole('button', {name: `${plugin.name} defaults`, exact: true})
+  for (let attempt = 1; ; attempt++) {
+    await nav.getByRole('button', {name: 'Server settings', exact: true}).click()
+    // The Gateway learns about the new application shortly after activation.
+    if (await defaults.waitFor({timeout: 10_000}).then(() => true, () => false)) break
+    assert.ok(attempt < 6, 'the Server settings page does not list Contacts')
+    await nav.getByRole('button', {name: 'Overview', exact: true}).click()
+  }
+  await defaults.click()
+  const policy = shell.getByRole('dialog', {name: `${plugin.name} defaults`})
+  await policy.getByText(/^1 address book is shared with this organization\./).waitFor()
+  await policy.getByRole('combobox', {name: 'Organization-wide address book sharing', exact: true}).selectOption('false')
+  await policy.getByRole('button', {name: 'Save application setting', exact: true}).click()
+  await policy.getByText('Application setting saved.', {exact: true}).waitFor()
+  await policy.getByText(/^1 address book is shared with this organization\./).waitFor()
+  await shell.screenshot({path: '/evidence/sharing-setting.png'})
+  const refused = await call('POST', '/books', {name: 'Refused fixture', access: 'view'}, 403)
+  assert.equal(refused.code, 'ORGANIZATION_SHARING_OFF')
+  assert.equal((await call('GET', '/books')).items.find(book => book.id === shared.id)?.access, 'view')
+  await policy.getByRole('button', {name: 'Clear application setting', exact: true}).click()
+  await policy.getByText('Application setting saved.', {exact: true}).waitFor()
+  await call('POST', '/books', {name: 'Allowed fixture', access: 'view'}, 201)
+  await policy.getByRole('button', {name: 'Close', exact: true}).click()
+  pass('the Server settings page showed how many address books are shared, turned sharing off and on through the '
+    + 'Gateway, and left the existing book shared')
   await shellContext.close()
 
   // A client may have lost the original response before the operator changed sources.

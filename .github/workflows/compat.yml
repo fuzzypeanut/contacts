@@ -1,4 +1,4 @@
-# Platform compatibility (compat/README.md): Contacts' unit tests, signed manifest, service suite and
+# Platform compatibility (compat/README.md): Contacts' unit tests, signed manifest, service and isolated browser suites and
 # retained-data upgrade against Authorization, the PostgreSQL deployment, the SDK and the design system of the
 # platform pinned in compat/suite.json, on every change on AMD64, and weekly (or on demand) against
 # the latest platform.
@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [service]
+        suite: [service, browser]
         runner: [ubuntu-24.04]  # fuzzypeanut/fuzzypeanut#246, until stable 1.0
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
