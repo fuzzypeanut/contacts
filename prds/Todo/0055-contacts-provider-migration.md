@@ -70,7 +70,7 @@ Provisional decisions, 2026-12-27, each the restrictive choice:
 - Credentials stay in service memory for at most 30 minutes, one connection for each person, with no refresh token. A restart means connecting again.
 - Operators list every origin. A private address must be pinned explicitly.
 - A CardDAV account must stay on one origin.
-- One person has one source operation at a time, one organization two and the service six. An operation ends after 45 seconds.
+- One person has one source operation at a time in all organizations together, one organization two and the service six. An operation ends after 45 seconds.
 - Listings held between requests share 20 MiB, and one organization gets at most a third of it: two books of the largest size. Three organizations together can still use up either limit, because the package has 128 MiB.
 - Each use of a source is recorded before the source is contacted, and its outcome after. A use without an outcome was interrupted.
 - A contact that does not fit Contacts' limits is reported and left out, never shortened.

@@ -1611,7 +1611,7 @@ def direct_import():
     with ThreadPoolExecutor(1) as pool:
         slow = pool.submit(source, **read, folder=people)
         time.sleep(1)
-        source(429, "IMPORT_SOURCE_LIMITED", **read, folder=people)
+        source(429, "IMPORT_SOURCE_BUSY", **read, folder=people)
         for person in (actor, other):
             source(who=person, operation="begin", provider="google")
         write("source-mode", "")
@@ -1685,8 +1685,9 @@ def direct_import_complete():
     source(502, "IMPORT_SOURCE_INCOMPLETE", operation="read", connection=linked["connection"], folder=linked["folders"][0]["id"], page=0, timeout=50)
     print("PASS CardDAV import of 1500 contacts from Contacts' own server is complete, and a book over the limit is refused")
 
-    # Two people in each of three organizations use every operation the service has.
-    people = [(who, org) for org in ("org-first", "org-second", "org-legacy") for who in (actor, other)]
+    # Two people in each of three organizations use every operation the service has. One person can use only one.
+    people = [(viewer, "org-first"), (member, "org-first"), (editor, "org-second"), (foreign, "org-second"),
+              (actor, "org-legacy"), (other, "org-legacy")]
     def attack(person, address, expected, reason):
         who, org = person
         linked = source(who=who, org=org, timeout=50, **{**DAV_LOGIN, "url":address})
@@ -1719,8 +1720,10 @@ def direct_import_fair():
         time.sleep(1)
         write("source-mode", "")
         for who in crowd[2:]:
-            source(429, "IMPORT_SOURCE_LIMITED", who=who, **people)
-        for who in (actor, other):
+            source(429, "IMPORT_SOURCE_BUSY", who=who, **people)
+        # Belonging to several organizations gives nobody a second operation.
+        source(429, "IMPORT_SOURCE_BUSY", who=actor, org="org-second", **people)
+        for who in (editor, foreign):
             assert source(who=who, org="org-second", **people)["folders"]
         assert not any(result.done() for result in slow), "the other organization did not have to wait"
         for result in slow:
@@ -1733,8 +1736,8 @@ def direct_import_fair():
         return linked
     # The listing of this source is held. Only its cards cannot be read.
     first = [list_large(who, "org-first", 502, "IMPORT_SOURCE_FAILED") for who in crowd[:2]]
-    list_large(editor, "org-first", 429, "IMPORT_SOURCE_LIMITED")
-    source(429, "IMPORT_SOURCE_LIMITED", who=viewer, timeout=50, **{**DAV_LOGIN, "url":site + "wide/"})
+    list_large(editor, "org-first", 429, "IMPORT_SOURCE_BUSY")
+    source(429, "IMPORT_SOURCE_BUSY", who=viewer, timeout=50, **{**DAV_LOGIN, "url":site + "wide/"})
     for who in (actor, other):
         list_large(who, "org-second", 502, "IMPORT_SOURCE_FAILED")
     source(who=actor, operation="close", connection=first[0])

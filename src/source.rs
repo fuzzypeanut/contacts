@@ -57,6 +57,7 @@ const DESTINATION: Fault = Fault(StatusCode::FORBIDDEN, "IMPORT_DESTINATION_DENI
 const EXPIRED: Fault = Fault(StatusCode::CONFLICT, "IMPORT_SOURCE_EXPIRED", "Connect to the import source again.");
 const REFUSED: Fault = Fault(StatusCode::CONFLICT, "IMPORT_SOURCE_REFUSED", "The import source refused access.");
 const LIMITED: Fault = Fault(StatusCode::TOO_MANY_REQUESTS, "IMPORT_SOURCE_LIMITED", "The import source is busy. Try again later.");
+const BUSY: Fault = Fault(StatusCode::TOO_MANY_REQUESTS, "IMPORT_SOURCE_BUSY", "Contacts is busy with other imports. Try again in a few minutes.");
 const FAILED: Fault = Fault(StatusCode::BAD_GATEWAY, "IMPORT_SOURCE_FAILED", "The import source did not answer correctly. Try again.");
 const INCOMPLETE: Fault = Fault(StatusCode::BAD_GATEWAY, "IMPORT_SOURCE_INCOMPLETE",
     "This address book is too large, or its server did not list all of it. Nothing was read.");
@@ -225,6 +226,20 @@ impl Drop for Share {
     }
 }
 
+/// A new connection that lasts only if it is confirmed. A request can end at any await, and then nobody knows its id.
+struct Unconfirmed<'a> { connections: &'a Mutex<HashMap<Uuid, Arc<Connection>>>, id: Uuid, confirmed: bool }
+
+impl Unconfirmed<'_> {
+    fn confirm(mut self) -> Uuid {
+        self.confirmed = true;
+        self.id
+    }
+}
+
+impl Drop for Unconfirmed<'_> {
+    fn drop(&mut self) { if !self.confirmed { held(self.connections).remove(&self.id); } }
+}
+
 /// One person's turn to use a source.
 struct Turn<'a> { busy: &'a Mutex<HashSet<(String, Uuid)>>, person: (String, Uuid) }
 
@@ -315,16 +330,20 @@ impl Sources {
     fn turn(&self, who: &Claims) -> Result<Turn<'_>, Fault> {
         let person = (who.organization_id.clone(), who.sub);
         let mut busy = held(&self.busy);
-        // A source can make every operation last until DEADLINE, so one organization never gets all of them.
-        if busy.len() >= WORK || busy.iter().filter(|other| other.0 == person.0).count() >= ORGANIZATION_WORK
-            || !busy.insert(person.clone()) { return Err(LIMITED); }
+        // A source can make every operation last until DEADLINE, so one organization never gets all of them, and neither
+        // does a person who belongs to several.
+        if busy.len() >= WORK || busy.iter().any(|other| other.1 == person.1)
+            || busy.iter().filter(|other| other.0 == person.0).count() >= ORGANIZATION_WORK { return Err(BUSY); }
+        busy.insert(person.clone());
         Ok(Turn { busy: &self.busy, person })
     }
 
     fn keep(&self, organization: &str, bytes: usize) -> Result<Share, Fault> {
+        // What has expired makes room first.
+        self.purge();
         let mut kept = held(&self.kept);
         let own = kept.get(organization).copied().unwrap_or(0) + bytes;
-        if own > ORGANIZATION_KEPT || kept.values().sum::<usize>() + bytes > KEPT { return Err(LIMITED); }
+        if own > ORGANIZATION_KEPT || kept.values().sum::<usize>() + bytes > KEPT { return Err(BUSY); }
         kept.insert(organization.to_owned(), own);
         Ok(Share { kept: self.kept.clone(), organization: organization.to_owned(), bytes })
     }
@@ -350,14 +369,14 @@ impl Sources {
     }
 
     /// One connection per account and organization; a new one replaces it.
-    fn hold(&self, connection: Connection) -> Result<Uuid, Fault> {
+    fn hold(&self, connection: Connection) -> Result<Unconfirmed<'_>, Fault> {
         self.purge();
         let id = Uuid::new_v4();
         let mut all = held(&self.connections);
         all.retain(|_, other| other.actor != connection.actor || other.organization != connection.organization);
-        if all.len() >= HELD { return Err(LIMITED); }
+        if all.len() >= HELD { return Err(BUSY); }
         all.insert(id, Arc::new(connection));
-        Ok(id)
+        Ok(Unconfirmed { connections: &self.connections, id, confirmed: false })
     }
 
     fn connection(&self, who: &Claims, id: Uuid) -> Result<Arc<Connection>, Fault> {
@@ -442,7 +461,7 @@ impl Sources {
         self.purge();
         let mut flows = held(&self.flows);
         flows.retain(|_, flow| flow.actor != who.sub || flow.organization != who.organization_id);
-        if flows.len() >= HELD { return Err(LIMITED); }
+        if flows.len() >= HELD { return Err(BUSY); }
         flows.insert(state, Flow { organization: who.organization_id.clone(), actor: who.sub, provider, verifier,
             expires: Instant::now() + FLOW_LIFETIME });
         Ok(url)
@@ -648,7 +667,7 @@ impl Sources {
     }
 
     async fn page(&self, connection: &Connection, folder: &Folder, page: usize) -> Result<(Vec<Item>, bool), Fault> {
-        let mut listing = connection.listing.try_lock().map_err(|_| LIMITED)?;
+        let mut listing = connection.listing.try_lock().map_err(|_| BUSY)?;
         if listing.as_ref().is_none_or(|listing| listing.folder != folder.id) {
             // The old listing makes room first.
             *listing = None;
@@ -1044,7 +1063,7 @@ async fn outcome<T>(app: &App, who: &Claims, id: Uuid, result: &Result<T, Fault>
     let outcome = match result {
         Ok(_) => "success",
         Err(fault) if fault.1 == REFUSED.1 => "refused",
-        Err(fault) if fault.1 == LIMITED.1 => "limited",
+        Err(fault) if fault.1 == LIMITED.1 || fault.1 == BUSY.1 => "limited",
         Err(fault) if fault.1 == DESTINATION.1 || fault.1 == DISABLED.1 => "denied",
         Err(_) => "failed",
     };
@@ -1060,18 +1079,15 @@ fn origin(provider: Provider, account: &str) -> String {
         .map(|url| url.origin().ascii_serialization()).unwrap_or_default()
 }
 
-/// Hold a new connection, then record the outcome the person gets.
+/// Hold a new connection, then record the outcome the person gets. Without that record the connection is dropped.
 async fn connected(app: &App, who: &Claims, entry: Uuid, result: Result<Connection, Fault>) -> Result<Json<Value>, Fault> {
     let result = result.and_then(|connection| {
         let (provider, folders) = (connection.provider, connection.folders.clone());
         Ok((app.sources.hold(connection)?, provider, folders))
     });
-    if let Err(fault) = outcome(app, who, entry, &result, 0).await {
-        if let Ok((id, ..)) = &result { held(&app.sources.connections).remove(id); }
-        return Err(fault);
-    }
-    let (id, provider, folders) = result?;
-    Ok(Json(json!({"connection": id, "provider": provider, "folders": folders})))
+    outcome(app, who, entry, &result, 0).await?;
+    let (connection, provider, folders) = result?;
+    Ok(Json(json!({"connection": connection.confirm(), "provider": provider, "folders": folders})))
 }
 
 pub(crate) async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body: Result<Json<Request>, JsonRejection>)
@@ -1223,10 +1239,44 @@ mod tests {
         }
     }
 
+    fn sources() -> Sources {
+        Sources { destinations: Vec::new(), clients: Clients::default(), flows: Mutex::default(),
+            connections: Mutex::default(), reading: Default::default(), kept: Default::default(), busy: Mutex::default() }
+    }
+
+    fn connection(sources: &Sources, bytes: usize, lifetime: Duration) -> Connection {
+        Connection { organization: "one".into(), actor: Uuid::new_v4(), provider: Provider::Carddav, account: String::new(),
+            secret: Secret::Token(String::new()), expires: Instant::now() + lifetime, folders: Vec::new(),
+            _kept: sources.keep("one", bytes).ok().unwrap(), listing: Default::default() }
+    }
+
+    #[tokio::test]
+    async fn a_connection_whose_request_ends_early_is_dropped() {
+        let sources = sources();
+        // The request ends while the outcome is being written.
+        let request = async {
+            let _held = sources.hold(connection(&sources, 4096, CREDENTIAL_LIFETIME)).ok().unwrap();
+            assert_eq!(held(&sources.connections).len(), 1);
+            std::future::pending::<()>().await
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(10), request).await.is_err());
+        assert!(held(&sources.connections).is_empty() && held(&sources.kept).is_empty());
+        let id = sources.hold(connection(&sources, 4096, CREDENTIAL_LIFETIME)).ok().unwrap().confirm();
+        assert!(held(&sources.connections).contains_key(&id));
+    }
+
+    #[test]
+    fn an_expired_connection_makes_room_at_once() {
+        let sources = sources();
+        sources.hold(connection(&sources, ORGANIZATION_KEPT, Duration::from_millis(20))).ok().unwrap().confirm();
+        assert!(sources.keep("one", 4096).is_err());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(sources.keep("one", 4096).is_ok());
+    }
+
     #[test]
     fn one_organization_leaves_memory_for_the_others() {
-        let sources = Sources { destinations: Vec::new(), clients: Clients::default(), flows: Mutex::default(),
-            connections: Mutex::default(), reading: Default::default(), kept: Default::default(), busy: Mutex::default() };
+        let sources = sources();
         // Two of the largest listings fit, with their connections.
         let first: Vec<_> = (0..2).map(|_| sources.keep("one", LISTING + 4096).ok().unwrap()).collect();
         assert!(sources.keep("one", LISTING).is_err());
