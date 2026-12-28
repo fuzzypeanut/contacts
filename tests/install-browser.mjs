@@ -7,7 +7,9 @@
 //   2. in the Administrative Shell, Contacts is disabled and uninstalled with its data retained;
 //   3. the release's local directory source is added, trusted by its index key fingerprint;
 //   4. the publisher key is trusted for the org.fuzzypeanut namespace, by its fingerprint;
-//   5. Contacts is installed from that source with one confirmation, allowing members to use it.
+//   5. Contacts is installed from that source with one confirmation, allowing members to use it;
+//   6. the Server settings page shows how many address books are shared with the organization, and turns that
+//      sharing off and on again through the administrative Gateway (PRD 0069 C-2).
 // Then, in the workspace Shell: the Contacts route answers through the Gateway, the retained contact is there, a new
 // one is stored, and the signed module mounts and lists the contact.
 import assert from 'node:assert/strict'
@@ -190,6 +192,36 @@ try {
     await shell.screenshot({path: '/evidence/install.png'})
   }
   pass(`one confirmation installed ${plugin.pluginId} ${plugin.version} for ${plugin.architecture} from ${plugin.source}: fetched, verified, admitted, provisioned, enrolled and activated by the platform`)
+
+  // PRD 0069 C-2: the platform's own settings page, through the administrative Gateway. This installation has one
+  // organization, so its settings are the workspace defaults on the Server settings page.
+  const shared = await call('POST', '/books', {name: 'Shared fixture', access: 'view'}, 201)
+  const defaults = shell.getByRole('region', {name: 'Workspace application defaults', exact: true})
+    .getByRole('button', {name: `${plugin.name} defaults`, exact: true})
+  for (let attempt = 1; ; attempt++) {
+    await nav.getByRole('button', {name: 'Server settings', exact: true}).click()
+    // The Gateway learns about the new application shortly after activation.
+    if (await defaults.waitFor({timeout: 10_000}).then(() => true, () => false)) break
+    assert.ok(attempt < 6, 'the Server settings page does not list Contacts')
+    await nav.getByRole('button', {name: 'Overview', exact: true}).click()
+  }
+  await defaults.click()
+  const policy = shell.getByRole('dialog', {name: `${plugin.name} defaults`})
+  await policy.getByText(/^1 address book is shared with this organization\./).waitFor()
+  await policy.getByRole('combobox', {name: 'Organization-wide address book sharing', exact: true}).selectOption('false')
+  await policy.getByRole('button', {name: 'Save application setting', exact: true}).click()
+  await policy.getByText('Application setting saved.', {exact: true}).waitFor()
+  await policy.getByText(/^1 address book is shared with this organization\./).waitFor()
+  await shell.screenshot({path: '/evidence/sharing-setting.png'})
+  const refused = await call('POST', '/books', {name: 'Refused fixture', access: 'view'}, 403)
+  assert.equal(refused.code, 'ORGANIZATION_SHARING_OFF')
+  assert.equal((await call('GET', '/books')).items.find(book => book.id === shared.id)?.access, 'view')
+  await policy.getByRole('button', {name: 'Clear application setting', exact: true}).click()
+  await policy.getByText('Application setting saved.', {exact: true}).waitFor()
+  await call('POST', '/books', {name: 'Allowed fixture', access: 'view'}, 201)
+  await policy.getByRole('button', {name: 'Close', exact: true}).click()
+  pass('the Server settings page showed how many address books are shared, turned sharing off and on through the '
+    + 'Gateway, and left the existing book shared')
   await shellContext.close()
 
   // A client may have lost the original response before the operator changed sources.

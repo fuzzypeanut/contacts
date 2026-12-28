@@ -13,6 +13,25 @@
     "typescript": ">=0.1.0 <0.2.0"
   },
   "dependencies": [],
+  "settings": [
+    {
+      "id": "org.fuzzypeanut.contacts.organization-sharing",
+      "title": "Organization-wide address book sharing",
+      "description": "Let members share address books with the whole organization. Existing shares stay in place.",
+      "levels": ["server", "organization"],
+      "type": "boolean",
+      "rule": "override"
+    },
+    {
+      "id": "org.fuzzypeanut.contacts.new-contact-book",
+      "referenceType": "org.fuzzypeanut.contacts.address-book",
+      "title": "Address book for new contacts",
+      "description": "Choose a writable address book in Contacts for new contacts.",
+      "levels": ["personal"],
+      "type": "text",
+      "private": true
+    }
+  ],
   "capabilities": {
     "provided": [
       {
@@ -66,6 +85,8 @@
         "cpuMillis": 250,
         "memoryMiB": 128
       },
+      "secretRefs": ["contacts-migration-oauth"],
+      "egressProfiles": ["contacts-migration"],
       "storage": {
         "database": true
       },

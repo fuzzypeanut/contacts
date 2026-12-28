@@ -11,7 +11,7 @@ Imports accept up to 100 contacts and 512 KiB per file. For larger books, export
 
 ## Direct imports
 
-Contacts can also read a source account once, without a file: Google Contacts, Microsoft 365 or Outlook.com contacts, and a remote CardDAV address book. They appear in the import source list only when the operator has configured them. **They are not available in installed releases yet:** the platform must first deliver the operator inputs below ([PRD 0055](prds/Todo/0055-contacts-provider-migration.md#platform-work)). They have been tested only with synthetic sources, not with real accounts.
+Contacts can also read a source account once, without a file: Google Contacts, Microsoft 365 or Outlook.com contacts, and a remote CardDAV address book. They appear in the import source list only when the operator has configured them. The operator approves the sources with `suite.sh contacts-migration` and opens the network path with `suite.sh contacts-migration-access on`, on a platform that has both commands ([PRD 0055](prds/Todo/0055-contacts-provider-migration.md#platform-work)). They have been tested only with synthetic sources, not with real accounts.
 
 Choose the source and connect. Google and Microsoft ask for your consent on their own page. For CardDAV, enter the approved server address, your user name and an app password if the provider offers one. Choose a source address book, load a page, clear any contact you do not want, then preview and import as with a file. Repeat for the next page. If a connection ends or a page fails, connect or try again: contacts already imported are recognized and skipped.
 

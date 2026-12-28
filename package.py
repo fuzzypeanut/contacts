@@ -63,6 +63,7 @@ manifest = {
     "platform": ">=1.0.0 <2.0.0",
     "sdks": {"rust": ">=0.1.0 <0.2.0", "typescript": ">=0.1.0 <0.2.0"},
     "dependencies": [],
+    "settings": json.loads(Path(__file__).with_name("plugin.json").read_text())["settings"],
     "capabilities": {"provided": [{
         "id": plugin + ".lookup", "version": "1.0.0", "route": "personal",
         "contract": {"path": "/contact-suggestions.openapi.json", "digest": stage(suggestions)}
@@ -75,6 +76,7 @@ manifest = {
                     "requests": [{"id": action, "optional": False}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 250, "memoryMiB": 128},
+                  "secretRefs": ["contacts-migration-oauth"], "egressProfiles": ["contacts-migration"],
                   "storage": {"database": True}, "migration": {"targetRevision": "0018", "mode": "expand"}}],
     "registrations": {"routes": [{"id": "personal", "prefix": "/api/v1/plugins/" + plugin, "service": "api",
                                    "methods": ["GET", "POST", "PUT", "DELETE"], "permission": action,

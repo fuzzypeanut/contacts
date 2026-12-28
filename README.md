@@ -12,6 +12,14 @@ Contacts supports structured profiles and photos, recently edited sorting, perso
 
 This repository owns Contacts for [FuzzyPeanut](https://github.com/fuzzypeanut/fuzzypeanut). Submit Contacts code, tests and application PRDs here only. The platform installer builds Contacts at the revision in its [suite manifest](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/compat/suite.json). For local integration, set `FP_COMPONENT_DIR_CONTACTS` to the absolute path of this checkout when running the platform installer. The installer still signs the package and submits it to the Registry.
 
+## Address book settings
+
+Choose **Manage Contacts → Address book for new contacts** to set a preferred writable destination. **Current address book** clears it. If the preferred book disappears or becomes read-only, opening a new contact switches to the personal book and displays a notice.
+
+Organization-wide sharing is allowed by default. A server lock takes precedence over the stored organization choice. Disabling sharing blocks new organization-wide grants and view-to-edit upgrades. A refused change returns `ORGANIZATION_SHARING_OFF`. Existing sharing, renames, reductions and named grants remain available.
+
+The [settings endpoints](contacts.openapi.json) require distinct administrative Gateway permissions for server management, organization management and diagnosis. Organization administrators can query `GET /books/organization-count` under the Contacts route prefix. The count excludes named grants. On an authorized organization settings GET, the Gateway can request the same count as `existingSharedBooks` with `X-FP-Include-Shared-Books: count` and the server layer as `inherited` with `X-FP-Include-Inherited: server`. Neither field appears in write receipts. Diagnosis records the actor, member, organization and time, and reveals only whether the private preference is set.
+
 ## Develop and test
 
 You need Docker (with Compose), bash, git and tar. Everything else runs in pinned containers.
@@ -28,7 +36,7 @@ The Rust SDK (`Cargo.toml`) and the design system (`Web.Dockerfile`) come from t
 
 The service suite uses disposable PostgreSQL, the real Authorization service, synthetic Ed25519 proofs and the Contacts runtime image. It verifies CRUD, optimistic revisions, idempotency, account and organization isolation, the app-owned mutation journal and database persistence after restart. It also seeds 25,000 disposable contacts and measures application requests through TLS and the real Authorization service.
 
-Run this repository’s [Contacts](tests/browser.mjs) and [sharing](tests/browser-sharing.mjs) browser workflows through the Shell against a signed Contacts installation.
+Run this repository’s [Contacts](tests/browser.mjs) and [sharing](tests/browser-sharing.mjs) browser workflows through the Shell against a signed Contacts installation. For a disposable signed module with synthetic sessions, run `bash tests/compat.sh pinned browser` as described in the [compatibility guide](compat/README.md).
 
 The owner-dev package uses the private development publisher under `org.fuzzypeanut` and the exact local OCI digest. No application, database or signing key is published. Build a fresh exact artifact for each new development version. The persistent install procedure uses the controlled Compose path, projects the workload credentials for the exact fence and activates only after a successful authenticated readiness check.
 

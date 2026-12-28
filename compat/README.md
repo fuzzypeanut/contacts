@@ -25,8 +25,17 @@ it weekly so a platform change that breaks Contacts is reported before a release
 
 The Release workflow runs `tests/install-browser.mjs` on disposable AMD64 Compose hosts.
 It replaces the installed Contacts with the signed dry-run release through the Administrative Shell and checks
-the retained contact and creation receipt through the Gateway. The separate `tests/browser.mjs` and
-`tests/browser-sharing.mjs` suites require a signed Shell and accounts provisioned for their scenarios.
+the retained contact and creation receipt through the Gateway. For live runs of `tests/browser.mjs` and
+`tests/browser-sharing.mjs`, provision a signed Shell and the accounts described in the scripts.
+
+Run `bash tests/compat.sh pinned browser` for isolated Chromium coverage. This builds the Shell frontend,
+Contacts, Authorization and the browser image. A disposable test publisher signs a package and verifies it
+before Chromium loads the module. A loopback fixture supplies synthetic accounts, session, catalog,
+appearance and route delegation. The administrative Shell's settings pages get the signed declarations and
+Contacts' own answers through a stand-in for the administrative Gateway. The direct import workflow
+(`tests/browser-source.mjs`) reads synthetic Google and CardDAV sources (`tests/source_fixture.py`). Contacts, Authorization and PostgreSQL process the application requests.
+The fixture shares a network namespace with Chromium and publishes no host ports. It does not exercise
+Registry admission, real sign-in, Gateway policy enforcement or the optional CardDAV enrollment flow.
 
 Until the platform publishes signed releases (PRD 0040), Authorization and the deployment fixtures are built
 from the platform source at the pinned commit. When releases exist, the suite manifest names released images

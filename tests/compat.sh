@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Platform compatibility (pinned suite manifest plus a scheduled run against the latest platform).
-#   bash tests/compat.sh [pinned|latest] [service]
+#   bash tests/compat.sh [pinned|latest] [service|browser]
 #     pinned   against the platform commit pinned in compat/suite.json (default)
 #     latest   against the newest platform: its latest v* release tag, else main
 #     service  Rust unit tests, the signed manifest against the platform schema, the service suite and the
-#              retained-data upgrade from this repository's main (the only suite; see compat/README.md)
+#              retained-data upgrade from this repository's main
+#     browser  signed module in Shell with local session and catalog fixtures
 # Everything runs in pinned containers; the host needs only Docker (with Compose), bash, git and tar.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -27,8 +28,8 @@ cleanup() {
 }
 trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
-usage() { echo "usage: bash tests/compat.sh [pinned|latest] [service]" >&2; exit 2; }
-case "$suites" in all|service) ;; *) usage ;; esac
+usage() { echo "usage: bash tests/compat.sh [pinned|latest] [service|browser]" >&2; exit 2; }
+case "$suites" in all|service|browser) ;; *) usage ;; esac
 [[ -n "$rust" ]] || { echo "FAIL could not read the Rust build image from Dockerfile"; exit 1; }
 
 case "$mode" in
@@ -87,6 +88,19 @@ docker build -q -f "$work/authorization.Dockerfile" -t "$tag-authorization" "$wo
 built+=("$tag-authorization")
 echo "PASS built the Contacts service and module and the platform's Authorization at $commit"
 
+if [[ "$suites" == browser ]]; then
+    step "Signed Contacts module in the Shell frontend"
+    docker build -q --target web --build-arg FP_GATEWAY_IMAGE=scratch -f "$work/platform/components/shell/Dockerfile" \
+        -t "$tag-shell" "$work/platform" >/dev/null
+    built+=("$tag-shell")
+    docker build -q -f "$work/platform/components/shell/tests/Dockerfile" -t "$tag-browser" "$work/platform/components/shell" >/dev/null
+    built+=("$tag-browser")
+    FP_CONTACTS_SIGNED_BROWSER=1 FP_TEST_SHELL_WEB_IMAGE="$tag-shell" FP_TEST_BROWSER_IMAGE="$tag-browser" \
+        FP_PLATFORM_DIR="$work/platform" FP_TEST_CONTACTS_IMAGE="$tag-contacts" \
+        FP_TEST_AUTHORIZATION_IMAGE="$tag-authorization" FP_TEST_DIST="$work/dist" bash tests/run.sh
+    exit 0
+fi
+
 step "Previous Contacts release for the retained-data upgrade"
 # The previous release is this repository's main until the change under test merges.
 git init -q "$work/base-repo"
@@ -132,6 +146,5 @@ echo
 echo "NOT RUN here: installation of Contacts through Registry admission and the controller. The Release workflow's"
 echo "        install job does that with a dry-run release on the pinned platform (tests/install.sh); no release of"
 echo "        Contacts or the platform is published yet (PRD 0040, PRD 0052 D-3, R-6)."
-echo "NOT RUN the browser suites (tests/browser.mjs, tests/browser-sharing.mjs): they need the signed Shell and"
-echo "        still run from the platform repository until PRD 0052 R-6 (compat/README.md)."
+echo "Run the isolated browser suites separately with bash tests/compat.sh pinned browser."
 printf '\nCompatibility checks (%s) passed against platform %s (%s).\n' "$suites" "$commit" "$mode"
