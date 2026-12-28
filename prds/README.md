@@ -5,13 +5,13 @@ Product requirements for Contacts. They were moved here from the [platform repos
 ## Open
 
 - [0055 Direct Contacts migration](Todo/0055-contacts-provider-migration.md)
-- [0069 Contacts: settings levels](Todo/0069-contacts-settings-levels.md)
 
 ## Done
 
 - [0005-2 Contacts CardDAV controlled-development increment](Done/0005-2-contacts-carddav.md)
 - [0005-3 Contacts CardDAV protocol conformance](Done/0005-3-contacts-carddav-protocol-conformance.md)
 - [0017 Named Contacts address-book sharing](Done/0017-contacts-address-book-sharing.md)
+- [0069 Contacts: settings levels](Done/0069-contacts-settings-levels.md)
 
 ## Conventions
 

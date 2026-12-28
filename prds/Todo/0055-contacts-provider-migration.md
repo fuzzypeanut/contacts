@@ -56,6 +56,8 @@ On 2026-12-27, at commit `a42c6c4` with version `1.0.0-dev.31` on AMD64, `bash t
 
 On 2026-12-28, with the settings of PRD 0069 merged in, both operator inputs declared and the platform pinned at `737a55d2c72b38569c6296bdb7b89c7b46520be1`, `bash tests/compat.sh pinned service` and `bash tests/compat.sh pinned browser` passed on AMD64. `tests/browser-source.mjs` runs the signed module in the real Shell frontend against the real Contacts service: a CardDAV source and a Google sign-in, both synthetic, with refusal, two pages and a repeated import. The browser suite found that the Manage Contacts panel closed whenever the page updated, and the panel now keeps its state. The service run came before that change, which touches only `web/Contacts.svelte`. Installation through the Registry runs in hosted CI (`tests/install.sh`), and the Compose and Helm access commands in platform PR 268.
 
+The hosted Compose upgrade of that PR passed on 2026-12-28: the approval of the new inputs, access on and off, restart, restore and rollback. Its Helm run found that the cluster's admission policy refused the import network policy, so access could not be switched on there. Commit `5d52606` fixes the chart. The platform changes after `737a55d` touch only the chart, installer tests and their workflow, so the results above still apply to the new pin. The hosted Helm result for the fix is open.
+
 Provisional decisions, 2026-12-27, each the restrictive choice:
 
 - Credentials stay in service memory for at most 30 minutes, one connection for each person, with no refresh token. A restart means connecting again.
@@ -67,7 +69,7 @@ Provisional decisions, 2026-12-27, each the restrictive choice:
 
 #### Platform work
 
-[Platform PR 268](https://github.com/fuzzypeanut/fuzzypeanut/pull/268) delivers the operator inputs. `compat/suite.json` pins its head, `737a55d2c72b38569c6296bdb7b89c7b46520be1`, so it must merge before this change does. Contacts declares both inputs in `plugin.json` and `package.py`:
+[Platform PR 268](https://github.com/fuzzypeanut/fuzzypeanut/pull/268) delivers the operator inputs. `compat/suite.json` pins its head, `8250f10bafd58a64722a66952474b5c44505719a`, so it must merge before this change does. Contacts declares both inputs in `plugin.json` and `package.py`:
 
 | Item | Value |
 |---|---|
