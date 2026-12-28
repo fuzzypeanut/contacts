@@ -492,6 +492,7 @@
                 </select>
               </label>
               {#if unavailable}<p>New contacts will use your personal address book until you choose another.</p>{/if}
+              <p class="fp-subtle">Administrators with diagnostic access can see whether you chose an address book, but not which one.</p>
             {/if}
             <Button onclick={() => void run(() => changeBook())} disabled={pending}>New address book</Button>
             {#if activeBook?.role === 'owner'}

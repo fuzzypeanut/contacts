@@ -72,6 +72,8 @@ The administrative Gateway routes ([platform PR 257](https://github.com/fuzzypea
 
 - Migration 0016 stores the personal choice and 0017 the sharing policy. They follow import migration 0015 (PRD 0055).
 - The personal setting stores a book ID, including one that is no longer usable, until the member clears or replaces it. The effective endpoint returns null for such a book. The editor then uses the personal book and says so. Clearing the choice restores the previous current-book behavior.
+- Manage Contacts says next to the choice that administrators with diagnostic access can see whether a book was chosen, but not which one (0066 S-9). `tests/browser-sharing.mjs` checks the sentence.
+- A saved server or personal value applies to the next request. `tests/crud.py` allows five seconds for the save and the changed answer together (0066 S-10).
 - A refused organization-wide share returns `ORGANIZATION_SHARING_OFF`. The dialog reloads the policy and explains the refusal.
 - Every administrative call needs the Gateway's administrative delegation and the matching settings grant. Each successful diagnosis is recorded without values.
 
