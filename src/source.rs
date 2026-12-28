@@ -13,7 +13,6 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Deserializer, Serialize, de::{DeserializeOwned, Error, SeqAccess, Visitor}};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use crate::{App, Claims, Fault, Fields, INVALID, UNAVAILABLE, actor,
@@ -37,6 +36,8 @@ const CHANGES: usize = 50;
 /// The paths of one address book, and all listings and folders held for every account, in bytes.
 const LISTING: usize = 3 * 1024 * 1024;
 const KEPT: usize = 20 * 1024 * 1024;
+/// One organization's part of KEPT. It holds two of the largest listings.
+const ORGANIZATION_KEPT: usize = KEPT / 3;
 const PATH_LIMIT: usize = 1024;
 /// A provider's page has at most 100 records. One larger than this cannot fit Contacts' limits.
 const RECORDS: usize = 1000;
@@ -45,8 +46,9 @@ const REDIRECTS: usize = 3;
 const FLOW_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const CREDENTIAL_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const HELD: usize = 1000;
-/// Remote operations at once in the whole service. One person has at most one of them.
+/// Remote operations at once in the whole service, and for one organization. One person has at most one of them.
 const WORK: usize = 6;
+const ORGANIZATION_WORK: usize = 2;
 /// The longest one operation may take, with all its requests.
 const DEADLINE: Duration = Duration::from_secs(45);
 
@@ -184,7 +186,7 @@ enum Step { Google(Option<String>), Graph(Url), Cards(Vec<String>),
     Unusable(Vec<String>) }
 
 /// Where each page of one folder read so far starts, so an interrupted page can be read again.
-struct Listing { folder: String, steps: Vec<Step>, _kept: Option<OwnedSemaphorePermit> }
+struct Listing { folder: String, steps: Vec<Step>, _kept: Share }
 
 struct Connection {
     organization: String,
@@ -194,7 +196,7 @@ struct Connection {
     secret: Secret,
     expires: Instant,
     folders: Vec<Folder>,
-    _kept: OwnedSemaphorePermit,
+    _kept: Share,
     /// The folder being read. Another folder replaces it.
     listing: tokio::sync::Mutex<Option<Listing>>,
 }
@@ -204,15 +206,27 @@ pub(crate) struct Sources {
     clients: Clients,
     flows: Mutex<HashMap<String, Flow>>,
     connections: Mutex<HashMap<Uuid, Arc<Connection>>>,
-    work: Semaphore,
     /// One reply is parsed at a time, because parsing needs several times its size.
     reading: tokio::sync::Mutex<()>,
-    kept: Arc<Semaphore>,
+    /// Bytes held between requests, for each organization.
+    kept: Arc<Mutex<HashMap<String, usize>>>,
+    /// Who is using a source now.
     busy: Mutex<HashSet<(String, Uuid)>>,
 }
 
+/// A part of an organization's memory for what is held between requests, given back when dropped.
+struct Share { kept: Arc<Mutex<HashMap<String, usize>>>, organization: String, bytes: usize }
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut kept = held(&self.kept);
+        if let Some(bytes) = kept.get_mut(&self.organization) { *bytes = bytes.saturating_sub(self.bytes); }
+        kept.retain(|_, bytes| *bytes > 0);
+    }
+}
+
 /// One person's turn to use a source.
-struct Turn<'a> { busy: &'a Mutex<HashSet<(String, Uuid)>>, person: (String, Uuid), _slot: SemaphorePermit<'a> }
+struct Turn<'a> { busy: &'a Mutex<HashSet<(String, Uuid)>>, person: (String, Uuid) }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) { held(self.busy).remove(&self.person); }
@@ -241,9 +255,8 @@ impl Sources {
             eprintln!("Direct contact imports are disabled: {error}");
             Default::default()
         });
-        Self { destinations, clients, flows: Mutex::default(), connections: Mutex::default(), work: Semaphore::new(WORK),
-            reading: Default::default(), kept: Arc::new(Semaphore::new(KEPT)),
-            busy: Mutex::default() }
+        Self { destinations, clients, flows: Mutex::default(), connections: Mutex::default(), reading: Default::default(),
+            kept: Default::default(), busy: Mutex::default() }
     }
 
     fn configured() -> anyhow::Result<(Vec<Destination>, Clients)> {
@@ -300,19 +313,24 @@ impl Sources {
     }
 
     fn turn(&self, who: &Claims) -> Result<Turn<'_>, Fault> {
-        let slot = self.work.try_acquire().map_err(|_| LIMITED)?;
         let person = (who.organization_id.clone(), who.sub);
-        if !held(&self.busy).insert(person.clone()) { return Err(LIMITED); }
-        Ok(Turn { busy: &self.busy, person, _slot: slot })
+        let mut busy = held(&self.busy);
+        // A source can make every operation last until DEADLINE, so one organization never gets all of them.
+        if busy.len() >= WORK || busy.iter().filter(|other| other.0 == person.0).count() >= ORGANIZATION_WORK
+            || !busy.insert(person.clone()) { return Err(LIMITED); }
+        Ok(Turn { busy: &self.busy, person })
     }
 
-    /// A share of the memory for what is held between requests.
-    fn keep(&self, bytes: usize) -> Result<OwnedSemaphorePermit, Fault> {
-        u32::try_from(bytes).ok().and_then(|bytes| self.kept.clone().try_acquire_many_owned(bytes).ok()).ok_or(LIMITED)
+    fn keep(&self, organization: &str, bytes: usize) -> Result<Share, Fault> {
+        let mut kept = held(&self.kept);
+        let own = kept.get(organization).copied().unwrap_or(0) + bytes;
+        if own > ORGANIZATION_KEPT || kept.values().sum::<usize>() + bytes > KEPT { return Err(LIMITED); }
+        kept.insert(organization.to_owned(), own);
+        Ok(Share { kept: self.kept.clone(), organization: organization.to_owned(), bytes })
     }
 
-    fn keep_folders(&self, folders: &[Folder]) -> Result<OwnedSemaphorePermit, Fault> {
-        self.keep(4096 + folders.iter().map(|folder| held_size(&folder.id) + held_size(&folder.name)).sum::<usize>())
+    fn keep_folders(&self, organization: &str, folders: &[Folder]) -> Result<Share, Fault> {
+        self.keep(organization, 4096 + folders.iter().map(|folder| held_size(&folder.id) + held_size(&folder.name)).sum::<usize>())
     }
 
     fn purge(&self) {
@@ -466,7 +484,7 @@ impl Sources {
         };
         if account.is_empty() || account.len() > 1024 { return Err(FAILED); }
         Ok(Connection { organization: flow.organization.clone(), actor: flow.actor, provider: flow.provider, account, secret,
-            expires, _kept: self.keep_folders(&folders)?, folders, listing: Default::default() })
+            expires, _kept: self.keep_folders(&flow.organization, &folders)?, folders, listing: Default::default() })
     }
 
     // Google People API.
@@ -643,8 +661,7 @@ impl Sources {
                 Step::Cards(names) | Step::Unusable(names) => names.iter().map(|name| held_size(name)).sum(),
                 _ => 0,
             }).sum::<usize>();
-            let kept = if size == 0 { None } else { Some(self.keep(size)?) };
-            *listing = Some(Listing { folder: folder.id.clone(), steps, _kept: kept });
+            *listing = Some(Listing { folder: folder.id.clone(), steps, _kept: self.keep(&connection.organization, size)? });
         }
         let steps = &mut listing.as_mut().ok_or(UNAVAILABLE)?.steps;
         if steps.is_empty() && page == 0 { return Ok((Vec::new(), false)); }
@@ -1043,9 +1060,18 @@ fn origin(provider: Provider, account: &str) -> String {
         .map(|url| url.origin().ascii_serialization()).unwrap_or_default()
 }
 
-fn connected(sources: &Sources, connection: Connection) -> Result<Json<Value>, Fault> {
-    let (provider, folders) = (connection.provider, connection.folders.clone());
-    Ok(Json(json!({"connection": sources.hold(connection)?, "provider": provider, "folders": folders})))
+/// Hold a new connection, then record the outcome the person gets.
+async fn connected(app: &App, who: &Claims, entry: Uuid, result: Result<Connection, Fault>) -> Result<Json<Value>, Fault> {
+    let result = result.and_then(|connection| {
+        let (provider, folders) = (connection.provider, connection.folders.clone());
+        Ok((app.sources.hold(connection)?, provider, folders))
+    });
+    if let Err(fault) = outcome(app, who, entry, &result, 0).await {
+        if let Ok((id, ..)) = &result { held(&app.sources.connections).remove(id); }
+        return Err(fault);
+    }
+    let (id, provider, folders) = result?;
+    Ok(Json(json!({"connection": id, "provider": provider, "folders": folders})))
 }
 
 pub(crate) async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body: Result<Json<Request>, JsonRejection>)
@@ -1061,9 +1087,7 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body
             let _turn = sources.turn(&who)?;
             let flow = sources.take_flow(&who, &state)?;
             let entry = journal(&app, &who, flow.provider, &origin(flow.provider, ""), "connect").await?;
-            let result = bounded(DEADLINE, sources.exchange(&flow, &code)).await;
-            outcome(&app, &who, entry, &result, 0).await?;
-            connected(sources, result?)
+            connected(&app, &who, entry, bounded(DEADLINE, sources.exchange(&flow, &code)).await).await
         }
         Request::Refuse { state } => {
             let flow = sources.take_flow(&who, &state)?;
@@ -1084,32 +1108,33 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, headers: HeaderMap, body
                 Ok(admitted) if admitted.carddav => bounded(DEADLINE, sources.dav_books(&url, &secret)).await,
                 _ => Err(DESTINATION),
             };
-            outcome(&app, &who, entry, &result, 0).await?;
-            let folders = result?;
-            connected(sources, Connection { organization: who.organization_id.clone(), actor: who.sub, provider: Provider::Carddav,
-                account, secret, expires: Instant::now() + CREDENTIAL_LIFETIME, _kept: sources.keep_folders(&folders)?, folders,
-                listing: Default::default() })
+            let result = result.and_then(|folders| Ok(Connection { organization: who.organization_id.clone(), actor: who.sub,
+                provider: Provider::Carddav, account, secret, expires: Instant::now() + CREDENTIAL_LIFETIME,
+                _kept: sources.keep_folders(&who.organization_id, &folders)?, folders, listing: Default::default() }));
+            connected(&app, &who, entry, result).await
         }
         Request::Read { connection: id, folder, page } => {
             let connection = sources.connection(&who, id)?;
             let folder = connection.folders.iter().find(|known| known.id == folder).ok_or(INVALID)?;
             let _turn = sources.turn(&who)?;
             let entry = journal(&app, &who, connection.provider, &origin(connection.provider, &connection.account), "read").await?;
-            let result = bounded(DEADLINE, sources.page(&connection, folder, page)).await;
-            outcome(&app, &who, entry, &result, result.as_ref().map_or(0, |(items, _)| items.len())).await?;
-            // An expired or revoked credential is dropped at once.
-            if matches!(&result, Err(fault) if fault.1 == REFUSED.1) { held(&sources.connections).remove(&id); }
-            let (items, next) = result?;
             // The same card in two books of one server is two source records. Google and Graph identifiers are per account.
             let account = if connection.provider == Provider::Carddav { format!("{} {}", connection.account, folder.id) }
                 else { connection.account.clone() };
-            let (mut cards, mut skipped) = (Vec::new(), Vec::new());
-            for item in items {
-                match item.fields {
-                    Ok(fields) => cards.push(card(connection.provider, &account, &item.source, fields)?),
-                    Err(label) => skipped.push(label),
+            let result = bounded(DEADLINE, sources.page(&connection, folder, page)).await.and_then(|(items, next)| {
+                let (mut cards, mut skipped) = (Vec::new(), Vec::new());
+                for item in items {
+                    match item.fields {
+                        Ok(fields) => cards.push(card(connection.provider, &account, &item.source, fields)?),
+                        Err(label) => skipped.push(label),
+                    }
                 }
-            }
+                Ok((cards, skipped, next))
+            });
+            outcome(&app, &who, entry, &result, result.as_ref().map_or(0, |(cards, skipped, _)| cards.len() + skipped.len())).await?;
+            // An expired or revoked credential is dropped at once.
+            if matches!(&result, Err(fault) if fault.1 == REFUSED.1) { held(&sources.connections).remove(&id); }
+            let (cards, skipped, next) = result?;
             Ok(Json(json!({"contacts": cards, "skipped": skipped, "next": next})))
         }
         Request::Close { connection: id } => {
@@ -1196,6 +1221,20 @@ mod tests {
             if received.get("groups").is_none() { received["groups"] = json!([]); }
             assert_eq!(received, expected);
         }
+    }
+
+    #[test]
+    fn one_organization_leaves_memory_for_the_others() {
+        let sources = Sources { destinations: Vec::new(), clients: Clients::default(), flows: Mutex::default(),
+            connections: Mutex::default(), reading: Default::default(), kept: Default::default(), busy: Mutex::default() };
+        // Two of the largest listings fit, with their connections.
+        let first: Vec<_> = (0..2).map(|_| sources.keep("one", LISTING + 4096).ok().unwrap()).collect();
+        assert!(sources.keep("one", LISTING).is_err());
+        let _others: Vec<_> = ["two", "three"].map(|name| sources.keep(name, ORGANIZATION_KEPT).ok().unwrap()).into();
+        assert!(sources.keep("four", LISTING).is_err(), "the total stays bounded");
+        drop(first);
+        assert!(sources.keep("four", LISTING).is_ok());
+        assert_eq!(held(&sources.kept).len(), 2, "nothing is kept for an organization without a share");
     }
 
     #[test]
