@@ -24,9 +24,15 @@ use crate::Fault;
 /// The bytes that one answer may hold in each lane: once as rows as they are read, once as the text that is sent.
 pub(crate) const SMALL: usize = 512 * 1024;
 pub(crate) const LARGE: usize = 4 * 1024 * 1024;
-const SMALL_PLACES: usize = 5;
+// Each budgeted build holds the request's own connection for the length of the answer and opens a second
+// connection for its snapshot: at most two per build. The global places are kept so that their number times two
+// does not exceed the runtime pool's connections (8); a burst of builds then never has one build wait for
+// another's second connection. Four is the fewest that still lets a second member take a place in each lane while
+// one member holds its own share. (A build that held a single connection for the whole request would lift this and
+// also leave the pool room for non-budgeted requests during a burst.)
+const SMALL_PLACES: usize = 2;
 const LARGE_PLACES: usize = 2;
-const SMALL_PLACES_EACH: usize = 3;
+const SMALL_PLACES_EACH: usize = 1;
 const LARGE_PLACES_EACH: usize = 1;
 /// Requests of one member that wait for a place.
 const WAITING_EACH: usize = 32;

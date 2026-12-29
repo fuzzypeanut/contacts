@@ -12,7 +12,21 @@ postgres=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf71370
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 authorization=${FP_TEST_AUTHORIZATION_IMAGE:?Set FP_TEST_AUTHORIZATION_IMAGE, or run bash tests/compat.sh}
 contacts=${FP_TEST_CONTACTS_IMAGE:?Set FP_TEST_CONTACTS_IMAGE, or run bash tests/compat.sh}
-compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
+compose_args=(-p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml")
+# Docker's automatic address pools can be exhausted by many parallel stacks; FP_CONTACTS_TEST_SUBNET pins this run's
+# network to a caller-reserved range instead of waiting for a free pool.
+if [[ -n "${FP_CONTACTS_TEST_SUBNET:-}" ]]; then
+    [[ "$FP_CONTACTS_TEST_SUBNET" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]
+    cat >"$root/network.yaml" <<YAML
+networks:
+  postgres:
+    ipam:
+      config:
+        - subnet: $FP_CONTACTS_TEST_SUBNET
+YAML
+    compose_args+=(-f "$root/network.yaml")
+fi
+compose() { docker compose "${compose_args[@]}" "$@"; }
 cleanup() {
     docker rm -f "$project-browser-fixture" "$project-contacts" "$project-source" "$project-authorization" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
@@ -210,6 +224,19 @@ WHERE a.organization='org-first' AND a.actor='5b0a6f8e-1c2d-4e3f-8a9b-0c1d2e3f4a
 SQL
 echo 'PASS a connection refused as busy is recorded as limited'
 fixture carddav_hostile || logs
+contacts_alive
+
+# I-2: large cards near the 200 KiB limit, read with their data by many devices at once, must not exhaust the 128 MiB.
+compose exec -T postgres sh -ec 'export PGUSER=fp_contacts_m PGPASSWORD="$(cat /fixture/second-migration)"
+    psql -Xq -v ON_ERROR_STOP=1 -d fp_contacts' <<'SQL'
+INSERT INTO address_book (organization,id,owner,name,access) VALUES
+    ('org-second','10000000-0000-4000-8000-0000000000aa','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','Large cards','private');
+INSERT INTO contact (organization,actor,id,name,email,telephone,book_id,profile)
+SELECT 'org-second','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',gen_random_uuid(),'Huge '||lpad(i::text,4,'0'),
+    'huge'||i||'@example.invalid','','10000000-0000-4000-8000-0000000000aa',
+    jsonb_build_object('notes', repeat('n', 190000)) FROM generate_series(1,600) i;
+SQL
+fixture carddav_memory || logs
 contacts_alive
 
 # PRD 0017 named address-book sharing.

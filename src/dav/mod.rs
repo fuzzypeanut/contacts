@@ -23,7 +23,7 @@ use props::{HOME, Kind, PRINCIPAL, ROOT, Resource, Wanted};
 use query::{Filter, QueryError};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{PgConnection, types::Json as DbJson};
+use sqlx::{PgConnection, Postgres, Transaction, types::Json as DbJson};
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 use xml::{
@@ -211,7 +211,7 @@ fn sync_value(key: &str, version: i64) -> String {
 
 async fn clock(db: &mut PgConnection, who: &Claims, owner: Uuid, name: &str) -> Result<i64, Fault> {
     Ok(sqlx::query_scalar(
-        "SELECT counter FROM dav_book_clock WHERE organization=$1 AND owner=$2 AND book=$3 FOR SHARE",
+        "SELECT counter FROM dav_book_clock WHERE organization=$1 AND owner=$2 AND book=$3",
     )
     .bind(&who.organization_id)
     .bind(owner)
@@ -219,6 +219,18 @@ async fn clock(db: &mut PgConnection, who: &Claims, owner: Uuid, name: &str) -> 
     .fetch_optional(db)
     .await?
     .unwrap_or(0))
+}
+
+/// A fresh pooled connection in a read-only repeatable-read transaction. Every batch of one DAV answer is then read
+/// from a single database snapshot, so a change committed between two batches can neither drop an entry from a
+/// listing nor make a still-present card look deleted to a sync client.
+async fn snapshot(app: &App) -> Result<Transaction<'static, Postgres>, Fault> {
+    let mut tx = app.db.begin().await.map_err(|_| UNAVAILABLE)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    Ok(tx)
 }
 
 /// A selected book the credential may use, with the caller's current role.
@@ -486,13 +498,13 @@ async fn multiget_emit(
     files: &[Option<&str>],
     bytes: usize,
 ) -> Result<String, Fault> {
-    let mut conn = app.db.acquire().await.map_err(|_| UNAVAILABLE)?;
+    let mut snap = snapshot(app).await?;
     let mut room = Room::new(bytes);
     let mut output = String::new();
     let pairs: Vec<(&str, Option<&str>)> = hrefs.iter().copied().zip(files.iter().copied()).collect();
     for window in pairs.chunks(CARD_PAGE as usize) {
         let needed: Vec<&str> = window.iter().filter_map(|(_, file)| *file).collect();
-        let found = items(&mut conn, who, book, &needed, wanted.needs_card()).await.map_err(|_| UNAVAILABLE)?;
+        let found = items(&mut *snap, who, book, &needed, wanted.needs_card()).await.map_err(|_| UNAVAILABLE)?;
         for (path, file) in window {
             let piece = match file.and_then(|file| found.get(file)) {
                 Some(item) => props::response(&card_resource(book, who, item, wanted), wanted),
@@ -737,15 +749,15 @@ async fn collection(
                 .capacity
                 .measured(who.sub, move |bytes| {
                     Box::pin(async move {
-                        let mut conn = app.db.acquire().await.map_err(|_| UNAVAILABLE)?;
+                        let mut snap = snapshot(app).await?;
                         let mut room = Room::new(bytes);
                         let prefix = props::response(
-                            &book_resource(&mut conn, who, book).await.map_err(|_| UNAVAILABLE)?,
+                            &book_resource(&mut *snap, who, book).await.map_err(|_| UNAVAILABLE)?,
                             wanted,
                         );
                         let _ = room.take(prefix.len());
                         let mut output = prefix;
-                        output.push_str(&members(&mut conn, who, book, wanted, empty, None, &mut room).await?);
+                        output.push_str(&members(&mut *snap, who, book, wanted, empty, None, &mut room).await?);
                         Ok(output)
                     })
                 })
@@ -1250,9 +1262,9 @@ async fn report(
                         .capacity
                         .measured(who.sub, move |bytes| {
                             Box::pin(async move {
-                                let mut conn = app.db.acquire().await.map_err(|_| UNAVAILABLE)?;
+                                let mut snap = snapshot(app).await?;
                                 let mut room = Room::new(bytes);
-                                members(&mut conn, who, book, wanted, filter, results, &mut room).await
+                                members(&mut *snap, who, book, wanted, filter, results, &mut room).await
                             })
                         })
                         .await?;
@@ -1361,10 +1373,9 @@ async fn report(
 /// counter the count limit stops at. Reading the names can refuse an unknown sync-token.
 struct SyncPrep {
     wanted: Wanted,
-    page: Vec<(String, bool, i64)>,
+    limit: i64,
     key: String,
-    version: i64,
-    next_by_count: i64,
+    token: Option<i64>,
 }
 
 async fn sync_prep(db: &mut PgConnection, who: &Claims, book: &Book, tree: &Element) -> Outcome<SyncPrep> {
@@ -1376,8 +1387,7 @@ async fn sync_prep(db: &mut PgConnection, who: &Claims, book: &Book, tree: &Elem
     let token = tree
         .child(DAV_NS, "sync-token")
         .map(|token| token.text.trim())
-        .filter(|token| !token.is_empty());
-    let after = token
+        .filter(|token| !token.is_empty())
         .map(|value| {
             value
                 .strip_prefix(&format!("urn:fp:carddav:{key}:"))
@@ -1386,7 +1396,19 @@ async fn sync_prep(db: &mut PgConnection, who: &Claims, book: &Book, tree: &Elem
                 .ok_or_else(|| condition(StatusCode::FORBIDDEN, "<D:valid-sync-token/>"))
         })
         .transpose()?;
-    let initial = after.is_none();
+    Ok(SyncPrep { wanted, limit, key, token })
+}
+
+/// Emit a sync-collection answer within the room. The clock, the changed names and the card bytes are read from one
+/// read-only repeatable-read snapshot, so a card deleted after the sync began is not reported deleted while it was
+/// still present at the token; the changes are read in small batches and each response is reserved before it is held.
+/// The token covers only what was sent and never moves past an unsent change, so a cut answer continues from where it
+/// stopped. A full room in the small lane escalates so the answer is built again in the large lane, where it is cut.
+async fn sync_emit(app: &App, who: &Claims, book: &Book, prep: &SyncPrep, bytes: usize) -> Result<String, Fault> {
+    let mut snap = snapshot(app).await?;
+    let version = clock(&mut *snap, who, book.owner, &book.name).await?;
+    let after = prep.token.unwrap_or(0);
+    let initial = prep.token.is_none();
     let changes: Vec<(String, bool, i64)> = sqlx::query_as(
         "SELECT name,deleted,counter FROM (
             SELECT DISTINCT ON(name) name,deleted,counter FROM dav_change WHERE organization=$1 AND owner=$2 AND book=$3
@@ -1396,34 +1418,27 @@ async fn sync_prep(db: &mut PgConnection, who: &Claims, book: &Book, tree: &Elem
     .bind(&who.organization_id)
     .bind(book.owner)
     .bind(&book.name)
-    .bind(after.unwrap_or(0))
+    .bind(after)
     .bind(version)
     .bind(initial)
-    .bind(limit + 1)
-    .fetch_all(&mut *db)
-    .await?;
-    let next_by_count = if changes.len() as i64 > limit {
-        changes[limit as usize - 1].2
+    .bind(prep.limit + 1)
+    .fetch_all(&mut *snap)
+    .await
+    .map_err(|_| UNAVAILABLE)?;
+    let next_by_count = if changes.len() as i64 > prep.limit {
+        changes[prep.limit as usize - 1].2
     } else {
         version
     };
-    let page = changes.into_iter().take(limit as usize).collect();
-    Ok(SyncPrep { wanted, page, key, version, next_by_count })
-}
-
-/// Emit a sync-collection answer within the room: the changes are read in small batches and each response is reserved
-/// before it is held. A token covers only what was sent, so a cut answer continues from where it stopped. A full room
-/// in the small lane escalates so the answer is built again in the large lane, where it is cut instead.
-async fn sync_emit(app: &App, who: &Claims, book: &Book, prep: &SyncPrep, bytes: usize) -> Result<String, Fault> {
-    let mut conn = app.db.acquire().await.map_err(|_| UNAVAILABLE)?;
+    let page: Vec<(String, bool, i64)> = changes.into_iter().take(prep.limit as usize).collect();
     let mut room = Room::new(bytes);
     let mut output = String::new();
-    let mut emitted = prep.version;
+    let mut emitted = after;
     let mut cut = false;
-    'windows: for window in prep.page.chunks(CARD_PAGE as usize) {
+    'windows: for window in page.chunks(CARD_PAGE as usize) {
         let needed: Vec<&str> =
             window.iter().filter(|(_, deleted, _)| !*deleted).map(|(file, _, _)| file.as_str()).collect();
-        let found = items(&mut conn, who, book, &needed, prep.wanted.needs_card()).await.map_err(|_| UNAVAILABLE)?;
+        let found = items(&mut *snap, who, book, &needed, prep.wanted.needs_card()).await.map_err(|_| UNAVAILABLE)?;
         for (file, removed, counter) in window {
             let piece = match found.get(file) {
                 Some(item) if !removed => props::response(&card_resource(book, who, item, &prep.wanted), &prep.wanted),
@@ -1441,11 +1456,11 @@ async fn sync_emit(app: &App, who: &Claims, book: &Book, prep: &SyncPrep, bytes:
         room.escalate()?;
         output.push_str(&truncated(&book.href()));
         emitted
-    } else if prep.next_by_count < prep.version {
+    } else if next_by_count < version {
         output.push_str(&truncated(&book.href()));
-        prep.next_by_count
+        next_by_count
     } else {
-        prep.version
+        version
     };
     output.push_str(&format!("<D:sync-token>{}</D:sync-token>", sync_value(&prep.key, covered)));
     Ok(output)

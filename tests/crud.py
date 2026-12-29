@@ -1768,6 +1768,42 @@ def carddav_hostile():
     device("REPORT", "books/personal/", query(find), Depth="1", timeout=30)
     print("PASS 48 hostile CardDAV requests at once leave Contacts running in 128 MiB")
 
+def carddav_memory():
+    """Large cards near the 200 KiB limit, read with their data by many devices at once. On a server that loads a
+    whole book into memory at once, a few of these reports fill the 128 MiB; the budget keeps each answer small and
+    refuses the rest, so Contacts stays alive."""
+    from concurrent.futures import ThreadPoolExecutor
+    wait_for_contacts()
+    book = "10000000-0000-4000-8000-0000000000aa"
+    heavy = query(text_filter("FN", "Huge"), prop="<getetag/><C:address-data/>")
+    def ask(_):
+        return device("REPORT", f"books/{book}/", heavy, books=[book], org="org-second",
+                      Depth="1", expected=(207, 503), timeout=120)[0]
+    with ThreadPoolExecutor(48) as pool:
+        list(pool.map(ask, range(144)))
+    # Pool completeness: a burst in which requests gave up mid-answer must not leave connections taken for good.
+    # Fire more concurrent cheap requests than the pool holds; every one must still be answered.
+    import time
+    time.sleep(2)
+    def cheap(_):
+        return device("PROPFIND", f"books/{book}/", props("<getetag/>"), books=[book], org="org-second",
+                      Depth="0", expected=(207,), timeout=30)[0]
+    with ThreadPoolExecutor(16) as small:
+        list(small.map(cheap, range(16)))
+    # A write into a book that already holds many large cards must not load them all for a check (the Calendar
+    # fault): a PUT or DELETE here touches only its own card, so these large writes stay within the limit too.
+    # Bulk goes in a preserved, unmapped line (as a real large card does); the NOTE model field is capped, so a
+    # card this size keeps its weight in an original line that is stored and rendered byte-for-byte.
+    big = "X-FP-BIG:" + "w" * 190000
+    def writer(i):
+        name = f"mem-write-{i}.vcf"
+        device("PUT", f"books/{book}/{name}", vcard(f"mw{i}", "Memory Write", big), expected=(201, 204),
+               books=[book], org="org-second", timeout=60)
+        device("DELETE", f"books/{book}/{name}", expected=(204,), books=[book], org="org-second", timeout=60)
+    with ThreadPoolExecutor(16) as writers:
+        list(writers.map(writer, range(32)))
+    print("PASS 48 large-card CardDAV reports and 32 large writes at once leave Contacts running in 128 MiB")
+
 def consent_error(provider, kind):
     return consent(provider, kind, expected=409)["code"]
 
@@ -1814,7 +1850,7 @@ elif sys.argv[1] == "guided_import":
     guided_import()
 elif sys.argv[1] == "source_prepare":
     source_prepare(*sys.argv[2:])
-elif sys.argv[1] in ("settings_admin", "personal_book", "direct_import", "direct_import_restart", "direct_import_complete", "direct_import_fair", "carddav_hostile", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
+elif sys.argv[1] in ("settings_admin", "personal_book", "direct_import", "direct_import_restart", "direct_import_complete", "direct_import_fair", "carddav_hostile", "carddav_memory", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
         "carddav_options", "carddav_properties", "carddav_conditions", "carddav_preconditions", "carddav_vcard",
         "carddav_query", "carddav_copy_move", "carddav_expand", "carddav_acl", "carddav_adversarial"):
     globals()[sys.argv[1]]()
