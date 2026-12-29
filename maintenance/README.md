@@ -2,7 +2,11 @@
 
 The adapter uses the existing Registry purge protocol and shared data-owner
 worker. A retained uninstall preserves data. Install `purge.sql` once as the
-Contacts database migrator. Grant a separately provisioned maintenance login
+Contacts database migrator. To update an existing installation to a newer
+`purge.sql`, apply only its `CREATE OR REPLACE FUNCTION fp_retained.purge(...)`
+statement as the migrator: re-running the whole file fails because the schema
+and tables already exist, and `CREATE OR REPLACE` keeps the function's existing
+`EXECUTE` grant, which dropping and recreating the function would lose. Grant a separately provisioned maintenance login
 database access, `USAGE` on `fp_retained` and `EXECUTE` on
 `fp_retained.purge(text,text,text,text)`. Give it no table privileges. The
 runtime role must have no access to this schema.

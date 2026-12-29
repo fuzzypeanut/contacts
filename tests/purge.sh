@@ -12,7 +12,9 @@ name="fp-contacts-purge-$(date +%s)-$$"
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 docker run -d --name "$name" --memory 512m --memory-swap 512m --network none -e POSTGRES_PASSWORD=test "$postgres" -c fsync=off >/dev/null
-psql() { docker exec -i -e PGPASSWORD=test "$name" psql -X -v ON_ERROR_STOP=1 -U postgres "$@"; }
+# Connect over TCP, not the socket: the image answers on the socket during its temporary first start, so a socket
+# readiness probe can pass before the database is really up. TCP is open only once the real server is listening.
+psql() { docker exec -i -e PGPASSWORD=test "$name" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres "$@"; }
 for _ in $(seq 1 180); do psql -q -c 'SELECT 1' >/dev/null 2>&1 && break; sleep 0.5; done
 # The runtime role the migrations revoke write access from, and the owned database.
 psql -c "CREATE ROLE contacts_r;"
