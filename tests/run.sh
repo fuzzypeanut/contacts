@@ -237,6 +237,7 @@ SELECT 'org-second','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',gen_random_uuid(),'Hu
     jsonb_build_object('notes', repeat('n', 190000)) FROM generate_series(1,600) i;
 SQL
 fixture carddav_memory || logs
+fixture carddav_memory_shapes || logs
 contacts_alive
 
 # PRD 0017 named address-book sharing.

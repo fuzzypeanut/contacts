@@ -23,20 +23,19 @@ use crate::Fault;
 
 /// The bytes that one answer may hold in each lane: once as rows as they are read, once as the text that is sent.
 pub(crate) const SMALL: usize = 512 * 1024;
-pub(crate) const LARGE: usize = 4 * 1024 * 1024;
-// Each budgeted build holds the request's own connection for the length of the answer and opens a second
-// connection for its snapshot: at most two per build. The global places are kept so that their number times two
-// does not exceed the runtime pool's connections (8); a burst of builds then never has one build wait for
-// another's second connection. Four is the fewest that still lets a second member take a place in each lane while
-// one member holds its own share. (A build that held a single connection for the whole request would lift this and
-// also leave the pool room for non-budgeted requests during a burst.)
+pub(crate) const LARGE: usize = 3 * 1024 * 1024;
+// Each budgeted build holds a single connection: the request gives its connection back before it waits for a
+// place, and opens one snapshot connection once it has the place. A request that only waits holds none, so a
+// burst of them cannot starve the pool and stall other members. The global places are kept low so that the
+// concurrent large answers stay well within the memory limit and non-budgeted requests still find a connection;
+// two is the fewest that still lets a second member take a place in each lane while one member holds its share.
 const SMALL_PLACES: usize = 2;
 const LARGE_PLACES: usize = 2;
 const SMALL_PLACES_EACH: usize = 1;
 const LARGE_PLACES_EACH: usize = 1;
 /// Requests of one member that wait for a place.
 const WAITING_EACH: usize = 32;
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_millis(1500);
 const SEND: Duration = Duration::from_secs(60);
 
 pub(crate) const BUSY: Fault = Fault(
@@ -110,11 +109,11 @@ impl Capacity {
         member
     }
 
-    pub(crate) async fn enter(&self, id: Uuid, lane: Lane) -> Result<Slot, Fault> {
+    pub(crate) async fn enter(&self, id: Uuid, lane: Lane, wait: Duration) -> Result<Slot, Fault> {
         let member = self.member(id);
         let _waiting = member.waiting.clone().try_acquire_owned().map_err(|_| BUSY)?;
         // The member's own place comes first, so that somebody who waits for it takes none of the shared ones.
-        let places = tokio::time::timeout(WAIT, async {
+        let places = tokio::time::timeout(wait, async {
             let own = member.lanes.place(lane).await?;
             Some((own, self.lanes.place(lane).await?))
         });
@@ -127,12 +126,16 @@ impl Capacity {
     pub(crate) async fn measured<'a, T>(
         &self, id: Uuid, build: impl Fn(usize) -> Building<'a, T>,
     ) -> Result<(T, Slot), Fault> {
-        let slot = self.enter(id, Lane::Small).await?;
+        // Both lanes share one wait budget: a request that escalates from the small lane to the large one still
+        // gives up with 503 before the Gateway ends the exchange, instead of waiting the full time in each lane.
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let slot = self.enter(id, Lane::Small, WAIT).await?;
         match build(SMALL).await {
             Err(fault) if fault.1 == TOO_LARGE.1 => drop(slot),
             other => return other.map(|answer| (answer, slot)),
         }
-        let slot = self.enter(id, Lane::Large).await?;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let slot = self.enter(id, Lane::Large, left).await?;
         build(LARGE).await.map(|answer| (answer, slot))
     }
 }
@@ -220,15 +223,15 @@ mod tests {
             let (busy, other) = (Uuid::new_v4(), Uuid::new_v4());
             let mut held = Vec::new();
             for _ in 0..SMALL_PLACES_EACH {
-                held.push(capacity.enter(busy, Lane::Small).await.ok().unwrap());
+                held.push(capacity.enter(busy, Lane::Small, WAIT).await.ok().unwrap());
             }
-            held.push(capacity.enter(busy, Lane::Large).await.ok().unwrap());
+            held.push(capacity.enter(busy, Lane::Large, WAIT).await.ok().unwrap());
             for lane in [Lane::Small, Lane::Large] {
-                assert_eq!(capacity.enter(busy, lane).await.err().unwrap().1, BUSY.1);
-                assert!(capacity.enter(other, lane).await.is_ok());
+                assert_eq!(capacity.enter(busy, lane, WAIT).await.err().unwrap().1, BUSY.1);
+                assert!(capacity.enter(other, lane, WAIT).await.is_ok());
             }
             held.clear();
-            assert!(capacity.enter(busy, Lane::Large).await.is_ok());
+            assert!(capacity.enter(busy, Lane::Large, WAIT).await.is_ok());
         });
     }
 
@@ -271,11 +274,11 @@ mod tests {
         block(async {
             let capacity = Capacity::new();
             let member = Uuid::new_v4();
-            let slot = capacity.enter(member, Lane::Large).await.ok().unwrap();
+            let slot = capacity.enter(member, Lane::Large, WAIT).await.ok().unwrap();
             let unread = send(vec![0; 1024 * 1024], slot);
-            assert!(capacity.enter(member, Lane::Large).await.is_err());
+            assert!(capacity.enter(member, Lane::Large, WAIT).await.is_err());
             tokio::time::sleep(SEND).await;
-            assert!(capacity.enter(member, Lane::Large).await.is_ok());
+            assert!(capacity.enter(member, Lane::Large, WAIT).await.is_ok());
             assert!(axum::body::to_bytes(unread, usize::MAX).await.is_err());
         });
     }

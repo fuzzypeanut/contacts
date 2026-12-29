@@ -258,6 +258,13 @@ pub(crate) struct Wanted {
     pub(crate) data: Option<DataRequest>,
 }
 
+/// Keep the first occurrence of each (namespace, name): a property named more than once is still answered only
+/// once, so a request cannot multiply one card's data by repeating a name.
+fn dedup(names: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut seen = std::collections::HashSet::new();
+    names.into_iter().filter(|pair| seen.insert(pair.clone())).collect()
+}
+
 impl Wanted {
     /// Read DAV:allprop (with DAV:include), DAV:propname or DAV:prop among `parent`'s children. None of them means
     /// allprop, as for an empty PROPFIND body.
@@ -278,10 +285,10 @@ impl Wanted {
         if chosen.len() > 1 {
             return Err(QueryError::Invalid);
         }
-        let include = parent
+        let include = dedup(parent
             .child(DAV_NS, "include")
             .map(Element::names)
-            .unwrap_or_default();
+            .unwrap_or_default());
         Ok(match chosen.first() {
             None => Self {
                 mode: Mode::All(include),
@@ -296,7 +303,7 @@ impl Wanted {
                 data: None,
             },
             Some(prop) => Self {
-                mode: Mode::Props(prop.names()),
+                mode: Mode::Props(dedup(prop.names())),
                 data: prop
                     .child(CARD_NS, "address-data")
                     .map(DataRequest::parse)
@@ -328,11 +335,13 @@ fn hrefs(list: &[&str]) -> String {
 pub(crate) fn response(resource: &Resource, wanted: &Wanted) -> String {
     let names: Vec<(String, String)> = match &wanted.mode {
         Mode::Props(names) => names.clone(),
-        Mode::All(include) => ALLPROP
-            .iter()
-            .map(|name| (DAV_NS.to_owned(), name.to_string()))
-            .chain(include.iter().cloned())
-            .collect(),
+        Mode::All(include) => dedup(
+            ALLPROP
+                .iter()
+                .map(|name| (DAV_NS.to_owned(), name.to_string()))
+                .chain(include.iter().cloned())
+                .collect(),
+        ),
         Mode::Names => {
             let found: String = PROPERTIES
                 .iter()
@@ -398,12 +407,16 @@ pub(crate) fn expand(
     depth: usize,
 ) -> Result<String, QueryError> {
     let (mut found, mut forbidden, mut missing) = (String::new(), String::new(), String::new());
+    let mut seen = std::collections::HashSet::new();
     for property in properties {
         if !property.is(DAV_NS, "property") {
             return Err(QueryError::Invalid);
         }
         let name = property.attr("name").ok_or(QueryError::Invalid)?;
         let ns = property.attr("namespace").unwrap_or(DAV_NS);
+        if !seen.insert((ns.to_owned(), name.to_owned())) {
+            continue;
+        }
         match value(resource, ns, name) {
             Some(Value::Hrefs(list)) if !property.children.is_empty() && depth < 3 => {
                 let mut content = String::new();
