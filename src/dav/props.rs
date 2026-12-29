@@ -265,6 +265,37 @@ fn dedup(names: Vec<(String, String)>) -> Vec<(String, String)> {
     names.into_iter().filter(|pair| seen.insert(pair.clone())).collect()
 }
 
+// Entrance limits on a PROPFIND or REPORT property set, checked before any answer is built. A home listing repeats
+// a resource's property set for every selected book, and each unknown name writes its namespace again in the 404
+// propstat, so an unbounded set multiplies the answer. Real clients name about 10 to 30 properties.
+//
+// The XML parser already caps every attribute value, namespace declarations included, at 256 raw bytes, so a
+// requested namespace is at most 256 bytes however it is escaped, and is written back at most once per name.
+// Worst case for a home listing of 32 books: per unknown name about 3 + 256 (name) + 10 + 256 (namespace) + 3
+// ~= 528 bytes; 64 names ~= 34 KiB per resource; one home plus 32 books ~= 33 * 34 KiB ~= 1.1 MiB serialized, a
+// few times that while it is built, far below the 128 MiB limit.
+const MAX_PROPS: usize = 64;
+const MAX_NAMESPACES: usize = 8;
+const MAX_NS_LEN: usize = 256;
+const MAX_NAME_LEN: usize = 256;
+
+fn bounded(names: &[(String, String)]) -> Result<(), QueryError> {
+    if names.len() > MAX_PROPS {
+        return Err(QueryError::Invalid);
+    }
+    let mut namespaces = std::collections::HashSet::new();
+    for (ns, name) in names {
+        if ns.len() > MAX_NS_LEN || name.len() > MAX_NAME_LEN {
+            return Err(QueryError::Invalid);
+        }
+        namespaces.insert(ns.as_str());
+    }
+    if namespaces.len() > MAX_NAMESPACES {
+        return Err(QueryError::Invalid);
+    }
+    Ok(())
+}
+
 impl Wanted {
     /// Read DAV:allprop (with DAV:include), DAV:propname or DAV:prop among `parent`'s children. None of them means
     /// allprop, as for an empty PROPFIND body.
@@ -289,6 +320,7 @@ impl Wanted {
             .child(DAV_NS, "include")
             .map(Element::names)
             .unwrap_or_default());
+        bounded(&include)?;
         Ok(match chosen.first() {
             None => Self {
                 mode: Mode::All(include),
@@ -302,13 +334,17 @@ impl Wanted {
                 mode: Mode::Names,
                 data: None,
             },
-            Some(prop) => Self {
-                mode: Mode::Props(dedup(prop.names())),
-                data: prop
-                    .child(CARD_NS, "address-data")
-                    .map(DataRequest::parse)
-                    .transpose()?,
-            },
+            Some(prop) => {
+                let names = dedup(prop.names());
+                bounded(&names)?;
+                Self {
+                    mode: Mode::Props(names),
+                    data: prop
+                        .child(CARD_NS, "address-data")
+                        .map(DataRequest::parse)
+                        .transpose()?,
+                }
+            }
         })
     }
 
@@ -406,14 +442,25 @@ pub(crate) fn expand(
     properties: &[Element],
     depth: usize,
 ) -> Result<String, QueryError> {
+    if properties.len() > MAX_PROPS {
+        return Err(QueryError::Invalid);
+    }
     let (mut found, mut forbidden, mut missing) = (String::new(), String::new(), String::new());
     let mut seen = std::collections::HashSet::new();
+    let mut namespaces = std::collections::HashSet::new();
     for property in properties {
         if !property.is(DAV_NS, "property") {
             return Err(QueryError::Invalid);
         }
         let name = property.attr("name").ok_or(QueryError::Invalid)?;
         let ns = property.attr("namespace").unwrap_or(DAV_NS);
+        if ns.len() > MAX_NS_LEN || name.len() > MAX_NAME_LEN {
+            return Err(QueryError::Invalid);
+        }
+        namespaces.insert(ns.to_owned());
+        if namespaces.len() > MAX_NAMESPACES {
+            return Err(QueryError::Invalid);
+        }
         if !seen.insert((ns.to_owned(), name.to_owned())) {
             continue;
         }
@@ -513,6 +560,26 @@ mod tests {
         );
         assert_eq!(output.matches("<D:supported-report>").count(), 7);
         assert!(!output.contains("write-content"));
+    }
+
+    #[test]
+    fn a_property_set_over_the_entrance_limit_is_refused() {
+        // Count, namespace count and lengths are capped before any answer is built.
+        let names: Vec<(String, String)> = (0..65).map(|i| (DAV_NS.to_owned(), format!("p{i}"))).collect();
+        assert!(bounded(&names).is_err());
+        let spaces: Vec<(String, String)> = (0..9).map(|i| (format!("urn:example:{i}"), "p".to_owned())).collect();
+        assert!(bounded(&spaces).is_err());
+        assert!(bounded(&[("n".repeat(MAX_NS_LEN + 1), "p".to_owned())]).is_err());
+        assert!(bounded(&[(DAV_NS.to_owned(), "p".repeat(MAX_NAME_LEN + 1))]).is_err());
+        let ok: Vec<(String, String)> = (0..MAX_PROPS).map(|i| (DAV_NS.to_owned(), format!("p{i}"))).collect();
+        assert!(bounded(&ok).is_ok());
+        // Wired into parsing: a PROPFIND naming 65 properties is rejected before anything is built.
+        let body = format!(
+            "<propfind xmlns=\"DAV:\"><prop>{}</prop></propfind>",
+            (0..65).map(|i| format!("<p{i}/>")).collect::<String>()
+        );
+        let tree = parse(body.as_bytes()).unwrap().unwrap();
+        assert!(Wanted::within(Some(&tree)).is_err());
     }
 
     #[test]

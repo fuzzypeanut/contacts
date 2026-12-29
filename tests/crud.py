@@ -1814,8 +1814,9 @@ def carddav_memory_shapes():
     book = "10000000-0000-4000-8000-0000000000aa"   # org-second, 600 cards near the size limit
     # 1. A property named many times is answered once, not multiplied until it fills the limit.
     repeated = query(text_filter("FN", "Huge"), prop="<getetag/>" + "<C:address-data/>" * 500)
-    device("REPORT", f"books/{book}/", repeated, books=[book], org="org-second", Depth="1",
-           expected=(207, 503), timeout=120)
+    _, body = device("REPORT", f"books/{book}/", repeated, books=[book], org="org-second", Depth="1",
+                     expected=(207,), timeout=120)
+    assert len(body) < 4 * 1024 * 1024, f"repeated names were not de-duplicated ({len(body)} bytes)"
     # 3. A single very large card with its data named many times stays within the limit.
     listing = responses(device("PROPFIND", f"books/{book}/", props("<getetag/>"), books=[book], org="org-second",
                                Depth="1", timeout=60)[1])
@@ -1844,11 +1845,20 @@ def carddav_memory_shapes():
     start = time.monotonic()
     device("PROPFIND", f"books/{other}/", props("<getetag/>"), books=[other], Depth="0", expected=(207,), timeout=15)
     elapsed = time.monotonic() - start
-    assert elapsed < 3.5, f"a second member waited {elapsed:.1f}s while another's reports held the pool"
+    assert elapsed < 2.0, f"a second member waited {elapsed:.1f}s while another's reports held the pool"
     for answer in busy:
         answer.result()
     pool.shutdown()
-    print("PASS repeated names, principal-match, a single large card and a waiting burst stay within 128 MiB")
+    # 5. A home listing of 32 books with the property set at the entrance limit (64 distinct unknown names in a
+    # 256-character namespace, plain and fully escaped) stays within the limit; a set over the limit is refused.
+    shelf = [new_book(f"home-budget {i}") for i in range(32)]
+    def home_report(ns, count):
+        names = "".join(f"<z:p{i}/>" for i in range(count))
+        return f'<propfind xmlns="DAV:" xmlns:z="{ns}"><prop>{names}</prop></propfind>'
+    for ns in ("urn:example:" + "n" * 244, "urn:" + "&amp;" * 50):
+        device("PROPFIND", "books/", home_report(ns, 64), books=shelf, Depth="1", expected=(207,), timeout=60)
+    device("PROPFIND", "books/", home_report("urn:x", 65), books=shelf, Depth="1", expected=(400,), timeout=30)
+    print("PASS repeated names, principal-match, a single large card, a waiting burst and a 32-book home listing stay within 128 MiB")
 
 def consent_error(provider, kind):
     return consent(provider, kind, expected=409)["code"]

@@ -33,8 +33,11 @@ const SMALL_PLACES: usize = 2;
 const LARGE_PLACES: usize = 2;
 const SMALL_PLACES_EACH: usize = 1;
 const LARGE_PLACES_EACH: usize = 1;
-/// Requests of one member that wait for a place.
-const WAITING_EACH: usize = 32;
+/// Requests of one member that wait for a place, and a smaller cap over the whole service: a waiting request holds
+/// its parsed body (kept small by the property limits in dav::props) but no connection, so without this nothing
+/// bounds how many wait at once.
+const WAITING_EACH: usize = 4;
+const WAITING_TOTAL: usize = 16;
 const WAIT: Duration = Duration::from_millis(1500);
 const SEND: Duration = Duration::from_secs(60);
 
@@ -87,12 +90,17 @@ pub(crate) struct Slot {
 
 pub(crate) struct Capacity {
     lanes: Lanes,
+    waiting: Semaphore,
     members: Mutex<HashMap<Uuid, Weak<Member>>>,
 }
 
 impl Capacity {
     pub(crate) fn new() -> Self {
-        Self { lanes: Lanes::new(SMALL_PLACES, LARGE_PLACES), members: Mutex::default() }
+        Self {
+            lanes: Lanes::new(SMALL_PLACES, LARGE_PLACES),
+            waiting: Semaphore::new(WAITING_TOTAL),
+            members: Mutex::default(),
+        }
     }
 
     fn member(&self, id: Uuid) -> Arc<Member> {
@@ -110,6 +118,9 @@ impl Capacity {
     }
 
     pub(crate) async fn enter(&self, id: Uuid, lane: Lane, wait: Duration) -> Result<Slot, Fault> {
+        // Bound waiters over the whole service, then per member, before anything else: a waiting request holds no
+        // connection, so the pool no longer limits how many wait at once.
+        let _waiting_all = self.waiting.try_acquire().map_err(|_| BUSY)?;
         let member = self.member(id);
         let _waiting = member.waiting.clone().try_acquire_owned().map_err(|_| BUSY)?;
         // The member's own place comes first, so that somebody who waits for it takes none of the shared ones.
@@ -280,6 +291,33 @@ mod tests {
             tokio::time::sleep(SEND).await;
             assert!(capacity.enter(member, Lane::Large, WAIT).await.is_ok());
             assert!(axum::body::to_bytes(unread, usize::MAX).await.is_err());
+        });
+    }
+
+    #[test]
+    fn waiting_requests_are_bounded_across_the_service() {
+        block(async {
+            let capacity = Arc::new(Capacity::new());
+            // Fill the shared small lane so every further request has to wait for a place.
+            let mut held = Vec::new();
+            for _ in 0..SMALL_PLACES {
+                held.push(capacity.enter(Uuid::new_v4(), Lane::Small, WAIT).await.ok().unwrap());
+            }
+            // Distinct members fill the service-wide waiting budget; each parks on the full lane holding a permit.
+            let mut waiters = Vec::new();
+            for _ in 0..WAITING_TOTAL {
+                let capacity = capacity.clone();
+                waiters.push(tokio::spawn(async move { capacity.enter(Uuid::new_v4(), Lane::Small, WAIT).await }));
+            }
+            for _ in 0..WAITING_TOTAL + 2 {
+                tokio::task::yield_now().await;
+            }
+            // A further request from a fresh member is refused at once, not queued.
+            assert_eq!(capacity.enter(Uuid::new_v4(), Lane::Small, WAIT).await.err().unwrap().1, BUSY.1);
+            tokio::time::advance(WAIT + Duration::from_millis(1)).await;
+            for waiter in waiters {
+                assert_eq!(waiter.await.unwrap().err().unwrap().1, BUSY.1);
+            }
         });
     }
 }
