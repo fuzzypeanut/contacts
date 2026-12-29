@@ -43,6 +43,15 @@ jobs:
           check fp-contacts:ci usr/local/bin/fp-contacts-starter usr/share/licenses/fp-contacts-starter/LICENSE usr/share/licenses/fp-contacts-starter/NOTICE \
             usr/share/licenses/fp-contacts-starter/THIRD_PARTY_LICENSES.md
           check fp-contacts-web:ci dist/main.js
+  purge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Retained-data purge empties every organization table and refuses a forgotten one
+        run: bash tests/purge.sh
   licenses:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

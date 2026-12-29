@@ -299,6 +299,19 @@ pub(crate) fn multistatus(contents: &str) -> Response {
         .into_response()
 }
 
+/// Like multistatus, but the answer is streamed and its place in the memory budget is held until it has been sent.
+pub(crate) fn multistatus_held(contents: String, slot: crate::capacity::Slot) -> Response {
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus {NAMESPACES_DECLARED}>{contents}</D:multistatus>"
+    );
+    (
+        StatusCode::MULTI_STATUS,
+        [(header::CONTENT_TYPE, XML)],
+        crate::capacity::send(body.into_bytes(), slot),
+    )
+        .into_response()
+}
+
 /// A DAV:error body naming one precondition or postcondition.
 pub(crate) fn error(status: StatusCode, condition: &str) -> Response {
     (

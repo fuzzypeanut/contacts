@@ -8,6 +8,7 @@ pub(crate) mod xml;
 use crate::{
     App, Claims, Fault, INVALID, MISSING, UNAUTHORIZED, UNAVAILABLE, actor,
     books::{self, Lock, Role},
+    capacity::Room,
     checked_actor, exchange, vcard,
 };
 use axum::{
@@ -22,11 +23,12 @@ use props::{HOME, Kind, PRINCIPAL, ROOT, Resource, Wanted};
 use query::{Filter, QueryError};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{PgConnection, types::Json as DbJson};
+use sqlx::{PgConnection, Postgres, Transaction, types::Json as DbJson};
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 use xml::{
-    CARD_NS, DAV_NS, Element, XmlError, href, multistatus, need_privileges, status_response,
+    CARD_NS, DAV_NS, Element, XmlError, href, multistatus, multistatus_held, need_privileges,
+    status_response,
 };
 
 const PRIVATE: &str = "/api/v1/plugins/org.fuzzypeanut.contacts/dav/";
@@ -34,8 +36,9 @@ const DAV: &str = "1, 3, access-control, addressbook, sync-collection";
 const LIMIT: i64 = 1000;
 const CARD_LIMIT: i64 = 30;
 const MULTIGET_LIMIT: usize = 100;
-const REPORT_BYTES: usize = 3 * 1024 * 1024;
 const PAGE: i64 = 500;
+/// Cards are read in small batches so that one answer never holds a whole page of them at once.
+const CARD_PAGE: i64 = 16;
 const FIXED_ALLOW: &str = "OPTIONS, PROPFIND, REPORT";
 const BOOK_ALLOW: &str = "OPTIONS, PROPFIND, REPORT, PROPPATCH, ACL";
 const CARD_ALLOW: &str =
@@ -208,7 +211,7 @@ fn sync_value(key: &str, version: i64) -> String {
 
 async fn clock(db: &mut PgConnection, who: &Claims, owner: Uuid, name: &str) -> Result<i64, Fault> {
     Ok(sqlx::query_scalar(
-        "SELECT counter FROM dav_book_clock WHERE organization=$1 AND owner=$2 AND book=$3 FOR SHARE",
+        "SELECT counter FROM dav_book_clock WHERE organization=$1 AND owner=$2 AND book=$3",
     )
     .bind(&who.organization_id)
     .bind(owner)
@@ -216,6 +219,18 @@ async fn clock(db: &mut PgConnection, who: &Claims, owner: Uuid, name: &str) -> 
     .fetch_optional(db)
     .await?
     .unwrap_or(0))
+}
+
+/// A fresh pooled connection in a read-only repeatable-read transaction. Every batch of one DAV answer is then read
+/// from a single database snapshot, so a change committed between two batches can neither drop an entry from a
+/// listing nor make a still-present card look deleted to a sync client.
+async fn snapshot(app: &App) -> Result<Transaction<'static, Postgres>, Fault> {
+    let mut tx = app.db.begin().await.map_err(|_| UNAVAILABLE)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    Ok(tx)
 }
 
 /// A selected book the credential may use, with the caller's current role.
@@ -238,19 +253,29 @@ async fn open_book(
     who: &Claims,
     allowed: &[String],
     name: &str,
+    lock: Lock,
 ) -> Outcome<Book> {
     if !allowed.iter().any(|entry| entry == name) {
         return Err(MISSING.into());
     }
     let id = book_id(name)?;
     // The same role function as the browser API decides every collection and item request.
-    let (owner, role) = books::access(app, db, who, id, Lock::Share).await?;
+    let (owner, role) = books::access(app, db, who, id, lock).await?;
     Ok(Book {
         name: name.to_owned(),
         id,
         owner,
         role,
     })
+}
+
+/// The fault inside a book access error, for a budgeted build whose own error type is Fault. open_book carries
+/// only a Fault.
+fn fault_of(error: DavError) -> Fault {
+    match error {
+        DavError::Fault(fault) => fault,
+        _ => UNAVAILABLE,
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -395,6 +420,7 @@ async fn page(
     book: &Book,
     after: &str,
     with_card: bool,
+    batch: i64,
 ) -> Outcome<Vec<Item>> {
     let sql = format!(
         "SELECT {} FROM contact WHERE organization=$1 AND actor=$2
@@ -407,7 +433,7 @@ async fn page(
         .bind(book.owner)
         .bind(book.id)
         .bind(after)
-        .bind(PAGE)
+        .bind(batch)
         .fetch_all(db)
         .await?)
 }
@@ -420,49 +446,94 @@ fn truncated(path: &str) -> String {
     )
 }
 
-/// The book's cards that match `filter`, at most `limit` of them. Truncation adds a 507 response for the book
-/// (RFC 6352 §8.6.2). Reading stops at the first card past the limit.
+/// The book's cards that match the filter, at most the result limit of them, bounded by the room: cards are read in
+/// small batches and each one is reserved before it is held. Truncation adds a 507 response for the book
+/// (RFC 6352 §8.6.2); when the room cannot hold the answer in the small lane it escalates so the answer is built again
+/// in the large lane, where it is cut instead.
 async fn members(
     db: &mut PgConnection,
     who: &Claims,
     book: &Book,
     wanted: &Wanted,
     filter: &Filter,
-    limit: Option<i64>,
-) -> Outcome<String> {
-    let maximum = if wanted.data.is_some() {
-        CARD_LIMIT
-    } else {
-        LIMIT
-    };
-    let limit = limit.unwrap_or(maximum).min(maximum);
+    results: Option<i64>,
+    room: &mut Room,
+) -> Result<String, Fault> {
+    let maximum = if wanted.data.is_some() { CARD_LIMIT } else { LIMIT };
+    let results = results.unwrap_or(maximum).min(maximum);
     let with_card = wanted.needs_card() || !filter.is_empty();
-    let (mut output, mut count, mut after, mut cut) = (String::new(), 0, String::new(), false);
+    let batch = if with_card { CARD_PAGE } else { PAGE };
+    let (mut output, mut count, mut after, mut cut) = (String::new(), 0i64, String::new(), false);
     'pages: loop {
-        let rows = page(db, who, book, &after, with_card).await?;
+        let rows = page(db, who, book, &after, with_card, batch).await.map_err(|_| UNAVAILABLE)?;
         for item in &rows {
             if !filter.is_empty()
                 && !filter.matches(&vcard::lines(&item.row, &item.uid, filter.mentions_photo()))
             {
                 continue;
             }
-            if count == limit || output.len() > REPORT_BYTES {
+            if count == results {
                 cut = true;
                 break 'pages;
             }
-            output.push_str(&props::response(
-                &card_resource(book, who, item, wanted),
-                wanted,
-            ));
+            let response = props::response(&card_resource(book, who, item, wanted), wanted);
+            if room.take(response.len()).is_err() {
+                cut = true;
+                break 'pages;
+            }
+            output.push_str(&response);
             count += 1;
         }
         match rows.last() {
-            Some(last) if rows.len() as i64 == PAGE => after = last.filename.clone(),
+            Some(last) if rows.len() as i64 == batch => after = last.filename.clone(),
             _ => break,
         }
     }
     if cut {
+        room.escalate()?;
         output.push_str(&truncated(&book.href()));
+    }
+    Ok(output)
+}
+
+/// The requested cards of a multiget, bounded by the room: they are read in small batches, and a card that does not
+/// fit is reported with its own 507 rather than its data (RFC 6352 §8.7). A full room in the small lane escalates so
+/// the answer is built again in the large lane.
+async fn multiget_emit(
+    app: &App,
+    who: &Claims,
+    allowed: &[String],
+    book: &Book,
+    wanted: &Wanted,
+    hrefs: &[&str],
+    files: &[Option<&str>],
+    bytes: usize,
+) -> Result<String, Fault> {
+    let mut snap = snapshot(app).await?;
+    let fresh = open_book(app, &mut *snap, who, allowed, &book.name, Lock::None).await.map_err(fault_of)?;
+    let book = &fresh;
+    let mut room = Room::new(bytes);
+    let mut output = String::new();
+    let pairs: Vec<(&str, Option<&str>)> = hrefs.iter().copied().zip(files.iter().copied()).collect();
+    for window in pairs.chunks(CARD_PAGE as usize) {
+        let needed: Vec<&str> = window.iter().filter_map(|(_, file)| *file).collect();
+        let found = items(&mut *snap, who, book, &needed, wanted.needs_card()).await.map_err(|_| UNAVAILABLE)?;
+        for (path, file) in window {
+            let piece = match file.and_then(|file| found.get(file)) {
+                Some(item) => props::response(&card_resource(book, who, item, wanted), wanted),
+                None => status_response(path, StatusCode::NOT_FOUND, None),
+            };
+            if room.take(piece.len()).is_err() {
+                room.escalate()?;
+                output.push_str(&status_response(
+                    path,
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    Some("<D:number-of-matches-within-limits/>"),
+                ));
+            } else {
+                output.push_str(&piece);
+            }
+        }
     }
     Ok(output)
 }
@@ -597,23 +668,21 @@ async fn serve(
         path: format!("{ROOT}{suffix}"),
     };
     let mut tx = app.db.begin().await?;
-    let response = match suffix {
-        "" | "principal/" | "books/" => fixed(&request, &mut tx).await?,
+    match suffix {
+        "" | "principal/" | "books/" => fixed(&request, tx).await,
         _ => {
             let tail = suffix.strip_prefix("books/").ok_or(MISSING)?;
             let (name, file) = tail.split_once('/').ok_or(MISSING)?;
-            let book = open_book(app, &mut tx, &who, allowed, name).await?;
+            let book = open_book(app, &mut tx, &who, allowed, name, Lock::Share).await?;
             if file.is_empty() {
-                collection(&request, &mut tx, &book).await?
+                collection(&request, tx, &book).await
             } else if valid_file(file) {
-                card(&request, &mut tx, &book, file).await?
+                card(&request, tx, &book, file).await
             } else {
-                return Err(MISSING.into());
+                Err(MISSING.into())
             }
         }
-    };
-    tx.commit().await?;
-    Ok(response)
+    }
 }
 
 fn options(allow: &'static str) -> Response {
@@ -621,7 +690,7 @@ fn options(allow: &'static str) -> Response {
 }
 
 /// The service root, the principal and the address-book home.
-async fn fixed(request: &Request<'_>, db: &mut PgConnection) -> Outcome<Response> {
+async fn fixed(request: &Request<'_>, mut tx: Transaction<'static, Postgres>) -> Outcome<Response> {
     let resource = Resource::fixed(&request.path).ok_or(MISSING)?;
     check_if(&request.test, &request.path, &[])?;
     match request.method {
@@ -644,11 +713,11 @@ async fn fixed(request: &Request<'_>, db: &mut PgConnection) -> Outcome<Response
                         for name in request.allowed {
                             // A selected book the account can no longer see is omitted; an unavailable decision
                             // fails closed.
-                            match open_book(request.app, db, request.who, request.allowed, name)
+                            match open_book(request.app, &mut tx, request.who, request.allowed, name, Lock::Share)
                                 .await
                             {
                                 Ok(book) => {
-                                    let resource = book_resource(db, request.who, &book).await?;
+                                    let resource = book_resource(&mut tx, request.who, &book).await?;
                                     output.push_str(&props::response(&resource, &wanted));
                                 }
                                 Err(DavError::Fault(Fault(
@@ -664,14 +733,14 @@ async fn fixed(request: &Request<'_>, db: &mut PgConnection) -> Outcome<Response
             }
             Ok(multistatus(&output))
         }
-        "REPORT" => report(request, db, &resource, None, None).await,
+        "REPORT" => report(request, tx, &resource, None, None).await,
         _ => Err(DavError::NotAllowed(FIXED_ALLOW)),
     }
 }
 
 async fn collection(
     request: &Request<'_>,
-    db: &mut PgConnection,
+    mut tx: Transaction<'static, Postgres>,
     book: &Book,
 ) -> Outcome<Response> {
     check_if(&request.test, &request.path, &[])?;
@@ -680,17 +749,42 @@ async fn collection(
         "PROPFIND" => {
             let depth = propfind_depth(request.headers)?;
             let wanted = propfind(request.bytes)?;
-            let mut output = props::response(&book_resource(db, request.who, book).await?, &wanted);
-            if depth == 1 {
-                output.push_str(
-                    &members(db, request.who, book, &wanted, &Filter::default(), None).await?,
-                );
+            if depth != 1 {
+                let output = props::response(&book_resource(&mut tx, request.who, book).await?, &wanted);
+                return Ok(multistatus(&output));
             }
-            Ok(multistatus(&output))
+            // One connection per request: give the connection back before waiting for a place, then build the
+            // whole answer in one read-only snapshot that decides access again.
+            tx.rollback().await.ok();
+            let who = request.who;
+            let empty = Filter::default();
+            let (app, wanted, empty, allowed, name) =
+                (request.app, &wanted, &empty, request.allowed, book.name.as_str());
+            let (content, slot) = app
+                .capacity
+                .measured(who.sub, move |bytes| {
+                    Box::pin(async move {
+                        let mut snap = snapshot(app).await?;
+                        let book = open_book(app, &mut *snap, who, allowed, name, Lock::None)
+                            .await
+                            .map_err(fault_of)?;
+                        let mut room = Room::new(bytes);
+                        let prefix = props::response(
+                            &book_resource(&mut *snap, who, &book).await.map_err(|_| UNAVAILABLE)?,
+                            wanted,
+                        );
+                        let _ = room.take(prefix.len());
+                        let mut output = prefix;
+                        output.push_str(&members(&mut *snap, who, &book, wanted, empty, None, &mut room).await?);
+                        Ok(output)
+                    })
+                })
+                .await?;
+            Ok(multistatus_held(content, slot))
         }
         "REPORT" => {
-            let resource = book_resource(db, request.who, book).await?;
-            report(request, db, &resource, Some(book), None).await
+            let resource = book_resource(&mut tx, request.who, book).await?;
+            report(request, tx, &resource, Some(book), None).await
         }
         "PROPPATCH" => proppatch(request, book),
         "ACL" => Err(denied(&request.path, "write-acl")),
@@ -701,13 +795,13 @@ async fn collection(
 
 async fn card(
     request: &Request<'_>,
-    db: &mut PgConnection,
+    mut tx: Transaction<'static, Postgres>,
     book: &Book,
     file: &str,
 ) -> Outcome<Response> {
     let method = request.method;
     let write = matches!(method, "PUT" | "DELETE" | "MOVE");
-    let Some(found) = item(db, request.who, book, file, write).await? else {
+    let Some(found) = item(&mut tx, request.who, book, file, write).await? else {
         return match method {
             "OPTIONS" => Ok(options(UNMAPPED_ALLOW)),
             "PUT" => {
@@ -715,7 +809,9 @@ async fn card(
                 if book.role < Role::Edit {
                     return Err(denied(&book.href(), "bind"));
                 }
-                put(request, db, book, file, None).await
+                let response = put(request, &mut tx, book, file, None).await?;
+                tx.commit().await?;
+                Ok(response)
             }
             "LOCK" | "UNLOCK" | "MKCOL" => Err(DavError::NotAllowed(UNMAPPED_ALLOW)),
             _ => Err(MISSING.into()),
@@ -762,13 +858,15 @@ async fn card(
         }
         "REPORT" => {
             let resource = card_resource(book, request.who, &found, &Wanted::within(None)?);
-            report(request, db, &resource, Some(book), Some(&found)).await
+            report(request, tx, &resource, Some(book), Some(&found)).await
         }
         "PUT" => {
             if book.role < Role::Edit {
                 return Err(denied(&request.path, "write-content"));
             }
-            put(request, db, book, file, Some(found)).await
+            let response = put(request, &mut tx, book, file, Some(found)).await?;
+            tx.commit().await?;
+            Ok(response)
         }
         "DELETE" => {
             if book.role < Role::Edit {
@@ -779,12 +877,17 @@ async fn card(
                 .bind(&request.who.organization_id)
                 .bind(book.owner)
                 .bind(found.row.id)
-                .execute(&mut *db)
+                .execute(&mut *tx)
                 .await?;
-            record(db, request.who, &book.name, found.row.id, "delete").await?;
+            record(&mut tx, request.who, &book.name, found.row.id, "delete").await?;
+            tx.commit().await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        "COPY" | "MOVE" => transfer(request, db, book, found).await,
+        "COPY" | "MOVE" => {
+            let response = transfer(request, &mut tx, book, found).await?;
+            tx.commit().await?;
+            Ok(response)
+        }
         "PROPPATCH" => proppatch(request, book),
         "ACL" => Err(denied(&request.path, "write-acl")),
         _ => Err(DavError::NotAllowed(CARD_ALLOW)),
@@ -1058,7 +1161,7 @@ async fn transfer(
     if moving && book.role < Role::Edit {
         return Err(denied(&book.href(), "unbind"));
     }
-    let to = open_book(request.app, db, who, request.allowed, name).await?;
+    let to = open_book(request.app, db, who, request.allowed, name, Lock::Share).await?;
     if to.role < Role::Edit {
         return Err(denied(&to.href(), "bind"));
     }
@@ -1145,7 +1248,7 @@ async fn transfer(
 
 async fn report(
     request: &Request<'_>,
-    db: &mut PgConnection,
+    mut tx: Transaction<'static, Postgres>,
     resource: &Resource,
     book: Option<&Book>,
     found: Option<&Item>,
@@ -1162,26 +1265,45 @@ async fn report(
         (CARD_NS, "addressbook-query", Some(book)) => {
             let wanted = Wanted::within(Some(&tree))?;
             let filter = Filter::parse(tree.child(CARD_NS, "filter"))?;
-            let limit = nresults(&tree, CARD_NS)?;
+            let results = nresults(&tree, CARD_NS)?;
             let depth = match header(request.headers, "depth")? {
                 None | Some("0") => 0,
                 Some("1" | "infinity") => 1,
                 Some(_) => return Err(invalid()),
             };
-            let output = match found {
+            match found {
                 // Depth 0 on a card examines that card; on the collection it examines only the collection, which
                 // is not an address object.
                 Some(found) => {
-                    if filter.matches(&vcard::lines(&found.row, &found.uid, filter.mentions_photo())) {
+                    let output = if filter.matches(&vcard::lines(&found.row, &found.uid, filter.mentions_photo())) {
                         props::response(&card_resource(book, who, found, &wanted), &wanted)
                     } else {
                         String::new()
-                    }
+                    };
+                    Ok(multistatus(&output))
                 }
-                None if depth == 0 => String::new(),
-                None => members(db, who, book, &wanted, &filter, limit).await?,
-            };
-            Ok(multistatus(&output))
+                None if depth == 0 => Ok(multistatus("")),
+                None => {
+                    tx.rollback().await.ok();
+                    let name = book.name.as_str();
+                    let allowed = request.allowed;
+                    let (app, wanted, filter) = (request.app, &wanted, &filter);
+                    let (content, slot) = app
+                        .capacity
+                        .measured(who.sub, move |bytes| {
+                            Box::pin(async move {
+                                let mut snap = snapshot(app).await?;
+                                let book = open_book(app, &mut *snap, who, allowed, name, Lock::None)
+                                    .await
+                                    .map_err(fault_of)?;
+                                let mut room = Room::new(bytes);
+                                members(&mut *snap, who, &book, wanted, filter, results, &mut room).await
+                            })
+                        })
+                        .await?;
+                    Ok(multistatus_held(content, slot))
+                }
+            }
         }
         (CARD_NS, "addressbook-multiget", Some(book)) => {
             let wanted = Wanted::within(Some(&tree))?;
@@ -1194,21 +1316,30 @@ async fn report(
                 .iter()
                 .map(|path| conditions::path_of(path).strip_prefix(base.as_str()).filter(|file| valid_file(file)))
                 .collect();
-            let requested: Vec<&str> = files.iter().flatten().copied().collect();
-            let found = items(db, who, book, &requested, wanted.needs_card()).await?;
-            let mut output = String::new();
-            for (path, file) in hrefs.iter().zip(files) {
-                match file.and_then(|file| found.get(file)) {
-                    Some(item) => output.push_str(&props::response(&card_resource(book, who, item, &wanted), &wanted)),
-                    None => output.push_str(&status_response(path, StatusCode::NOT_FOUND, None)),
-                }
-                if output.len() > REPORT_BYTES {
-                    return Err(condition(StatusCode::INSUFFICIENT_STORAGE, "<D:number-of-matches-within-limits/>"));
-                }
-            }
-            Ok(multistatus(&output))
+            tx.rollback().await.ok();
+            let allowed = request.allowed;
+            let (app, wanted, hrefs, files) = (request.app, &wanted, &hrefs, &files);
+            let (content, slot) = app
+                .capacity
+                .measured(who.sub, move |bytes| {
+                    Box::pin(async move { multiget_emit(app, who, allowed, book, wanted, hrefs, files, bytes).await })
+                })
+                .await?;
+            Ok(multistatus_held(content, slot))
         }
-        (DAV_NS, "sync-collection", Some(book)) => sync(db, who, book, &tree).await,
+        (DAV_NS, "sync-collection", Some(book)) => {
+            let prep = sync_prep(&mut tx, who, book, &tree).await?;
+            tx.rollback().await.ok();
+            let allowed = request.allowed;
+            let (app, prep) = (request.app, &prep);
+            let (content, slot) = app
+                .capacity
+                .measured(who.sub, move |bytes| {
+                    Box::pin(async move { sync_emit(app, who, allowed, book, prep, bytes).await })
+                })
+                .await?;
+            Ok(multistatus_held(content, slot))
+        }
         (DAV_NS, "expand-property", _) => Ok(multistatus(&props::expand(resource, &tree.children, 0)?)),
         (DAV_NS, "acl-principal-prop-set", _) => Err(denied(&resource.href, "read-acl")),
         (DAV_NS, "principal-search-property-set", _) => Ok((
@@ -1223,6 +1354,31 @@ async fn report(
             let wanted = Wanted::within(Some(&tree))?;
             let own = tree.child(DAV_NS, "self");
             let property = tree.child(DAV_NS, "principal-property");
+            // The owner-members case reads every card of the book, so it goes through the shared budget in one
+            // snapshot, like addressbook-query.
+            if let (None, Some(property), Some(book)) = (own, property, book) {
+                let owner = property.children.len() == 1 && property.children[0].is(DAV_NS, "owner");
+                if owner && book.owner == who.sub && found.is_none() {
+                    tx.rollback().await.ok();
+                    let name = book.name.as_str();
+                    let allowed = request.allowed;
+                    let (app, wanted) = (request.app, &wanted);
+                    let (content, slot) = app
+                        .capacity
+                        .measured(who.sub, move |bytes| {
+                            Box::pin(async move {
+                                let mut snap = snapshot(app).await?;
+                                let book = open_book(app, &mut *snap, who, allowed, name, Lock::None)
+                                    .await
+                                    .map_err(fault_of)?;
+                                let mut room = Room::new(bytes);
+                                members(&mut *snap, who, &book, wanted, &Filter::default(), None, &mut room).await
+                            })
+                        })
+                        .await?;
+                    return Ok(multistatus_held(content, slot));
+                }
+            }
             let output = match (own, property, book) {
                 (Some(_), None, None) => props::response(&Resource::fixed(PRINCIPAL).ok_or(UNAVAILABLE)?, &wanted),
                 (Some(_), None, Some(_)) => String::new(),
@@ -1231,7 +1387,7 @@ async fn report(
                     match found {
                         _ if !owner || book.owner != who.sub => String::new(),
                         Some(found) => props::response(&card_resource(book, who, found, &wanted), &wanted),
-                        None => members(db, who, book, &wanted, &Filter::default(), None).await?,
+                        None => String::new(),
                     }
                 }
                 (None, Some(_), None) => String::new(),
@@ -1272,26 +1428,26 @@ async fn report(
 }
 
 /// RFC 6578 sync-collection: changes since a token, oldest first, at most the limit per page.
-async fn sync(
-    db: &mut PgConnection,
-    who: &Claims,
-    book: &Book,
-    tree: &Element,
-) -> Outcome<Response> {
+/// What a sync-collection answer needs, read cheaply up front: the properties asked for, the changed resource names
+/// in counter order (never more than one over the count limit), the collection key and current version, and the
+/// counter the count limit stops at. Reading the names can refuse an unknown sync-token.
+struct SyncPrep {
+    wanted: Wanted,
+    limit: i64,
+    key: String,
+    token: Option<i64>,
+}
+
+async fn sync_prep(db: &mut PgConnection, who: &Claims, book: &Book, tree: &Element) -> Outcome<SyncPrep> {
     let wanted = Wanted::within(Some(tree))?;
-    let maximum = if wanted.data.is_some() {
-        CARD_LIMIT
-    } else {
-        LIMIT
-    };
+    let maximum = if wanted.data.is_some() { CARD_LIMIT } else { LIMIT };
     let limit = nresults(tree, DAV_NS)?.unwrap_or(maximum).min(maximum);
     let key = sync_key(who, book.owner, &book.name);
     let version = clock(db, who, book.owner, &book.name).await?;
     let token = tree
         .child(DAV_NS, "sync-token")
         .map(|token| token.text.trim())
-        .filter(|token| !token.is_empty());
-    let after = token
+        .filter(|token| !token.is_empty())
         .map(|value| {
             value
                 .strip_prefix(&format!("urn:fp:carddav:{key}:"))
@@ -1300,7 +1456,21 @@ async fn sync(
                 .ok_or_else(|| condition(StatusCode::FORBIDDEN, "<D:valid-sync-token/>"))
         })
         .transpose()?;
-    let initial = after.is_none();
+    Ok(SyncPrep { wanted, limit, key, token })
+}
+
+/// Emit a sync-collection answer within the room. The clock, the changed names and the card bytes are read from one
+/// read-only repeatable-read snapshot, so a card deleted after the sync began is not reported deleted while it was
+/// still present at the token; the changes are read in small batches and each response is reserved before it is held.
+/// The token covers only what was sent and never moves past an unsent change, so a cut answer continues from where it
+/// stopped. A full room in the small lane escalates so the answer is built again in the large lane, where it is cut.
+async fn sync_emit(app: &App, who: &Claims, allowed: &[String], book: &Book, prep: &SyncPrep, bytes: usize) -> Result<String, Fault> {
+    let mut snap = snapshot(app).await?;
+    let fresh = open_book(app, &mut *snap, who, allowed, &book.name, Lock::None).await.map_err(fault_of)?;
+    let book = &fresh;
+    let version = clock(&mut *snap, who, book.owner, &book.name).await?;
+    let after = prep.token.unwrap_or(0);
+    let initial = prep.token.is_none();
     let changes: Vec<(String, bool, i64)> = sqlx::query_as(
         "SELECT name,deleted,counter FROM (
             SELECT DISTINCT ON(name) name,deleted,counter FROM dav_change WHERE organization=$1 AND owner=$2 AND book=$3
@@ -1310,46 +1480,52 @@ async fn sync(
     .bind(&who.organization_id)
     .bind(book.owner)
     .bind(&book.name)
-    .bind(after.unwrap_or(0))
+    .bind(after)
     .bind(version)
     .bind(initial)
-    .bind(limit + 1)
-    .fetch_all(&mut *db)
-    .await?;
-    let next = if changes.len() as i64 > limit {
-        changes[limit as usize - 1].2
+    .bind(prep.limit + 1)
+    .fetch_all(&mut *snap)
+    .await
+    .map_err(|_| UNAVAILABLE)?;
+    let next_by_count = if changes.len() as i64 > prep.limit {
+        changes[prep.limit as usize - 1].2
     } else {
         version
     };
-    let page = &changes[..changes.len().min(limit as usize)];
-    let files: Vec<&str> = page
-        .iter()
-        .filter(|(_, deleted, _)| !deleted)
-        .map(|(file, _, _)| file.as_str())
-        .collect();
-    let found = items(db, who, book, &files, wanted.needs_card()).await?;
+    let page: Vec<(String, bool, i64)> = changes.into_iter().take(prep.limit as usize).collect();
+    let mut room = Room::new(bytes);
     let mut output = String::new();
-    for (file, removed, _) in page {
-        match found.get(file) {
-            Some(item) if !removed => output.push_str(&props::response(
-                &card_resource(book, who, item, &wanted),
-                &wanted,
-            )),
-            _ => output.push_str(&status_response(
-                &format!("{}{file}", book.href()),
-                StatusCode::NOT_FOUND,
-                None,
-            )),
+    let mut emitted = after;
+    let mut cut = false;
+    'windows: for window in page.chunks(CARD_PAGE as usize) {
+        let needed: Vec<&str> =
+            window.iter().filter(|(_, deleted, _)| !*deleted).map(|(file, _, _)| file.as_str()).collect();
+        let found = items(&mut *snap, who, book, &needed, prep.wanted.needs_card()).await.map_err(|_| UNAVAILABLE)?;
+        for (file, removed, counter) in window {
+            let piece = match found.get(file) {
+                Some(item) if !removed => props::response(&card_resource(book, who, item, &prep.wanted), &prep.wanted),
+                _ => status_response(&format!("{}{file}", book.href()), StatusCode::NOT_FOUND, None),
+            };
+            if room.take(piece.len()).is_err() {
+                cut = true;
+                break 'windows;
+            }
+            output.push_str(&piece);
+            emitted = *counter;
         }
     }
-    if next < version {
+    let covered = if cut {
+        room.escalate()?;
         output.push_str(&truncated(&book.href()));
-    }
-    output.push_str(&format!(
-        "<D:sync-token>{}</D:sync-token>",
-        sync_value(&key, next)
-    ));
-    Ok(multistatus(&output))
+        emitted
+    } else if next_by_count < version {
+        output.push_str(&truncated(&book.href()));
+        next_by_count
+    } else {
+        version
+    };
+    output.push_str(&format!("<D:sync-token>{}</D:sync-token>", sync_value(&prep.key, covered)));
+    Ok(output)
 }
 
 #[cfg(test)]

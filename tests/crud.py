@@ -1768,6 +1768,98 @@ def carddav_hostile():
     device("REPORT", "books/personal/", query(find), Depth="1", timeout=30)
     print("PASS 48 hostile CardDAV requests at once leave Contacts running in 128 MiB")
 
+def carddav_memory():
+    """Large cards near the 200 KiB limit, read with their data by many devices at once. On a server that loads a
+    whole book into memory at once, a few of these reports fill the 128 MiB; the budget keeps each answer small and
+    refuses the rest, so Contacts stays alive."""
+    from concurrent.futures import ThreadPoolExecutor
+    wait_for_contacts()
+    book = "10000000-0000-4000-8000-0000000000aa"
+    heavy = query(text_filter("FN", "Huge"), prop="<getetag/><C:address-data/>")
+    def ask(_):
+        return device("REPORT", f"books/{book}/", heavy, books=[book], org="org-second",
+                      Depth="1", expected=(207, 503), timeout=120)[0]
+    with ThreadPoolExecutor(48) as pool:
+        list(pool.map(ask, range(144)))
+    # Pool completeness: a burst in which requests gave up mid-answer must not leave connections taken for good.
+    # Fire more concurrent cheap requests than the pool holds; every one must still be answered.
+    import time
+    time.sleep(2)
+    def cheap(_):
+        return device("PROPFIND", f"books/{book}/", props("<getetag/>"), books=[book], org="org-second",
+                      Depth="0", expected=(207,), timeout=30)[0]
+    with ThreadPoolExecutor(16) as small:
+        list(small.map(cheap, range(16)))
+    # A write into a book that already holds many large cards must not load them all for a check (the Calendar
+    # fault): a PUT or DELETE here touches only its own card, so these large writes stay within the limit too.
+    # Bulk goes in a preserved, unmapped line (as a real large card does); the NOTE model field is capped, so a
+    # card this size keeps its weight in an original line that is stored and rendered byte-for-byte.
+    big = "X-FP-BIG:" + "w" * 190000
+    def writer(i):
+        name = f"mem-write-{i}.vcf"
+        device("PUT", f"books/{book}/{name}", vcard(f"mw{i}", "Memory Write", big), expected=(201, 204),
+               books=[book], org="org-second", timeout=60)
+        device("DELETE", f"books/{book}/{name}", expected=(204,), books=[book], org="org-second", timeout=60)
+    with ThreadPoolExecutor(16) as writers:
+        list(writers.map(writer, range(32)))
+    print("PASS 48 large-card CardDAV reports and 32 large writes at once leave Contacts running in 128 MiB")
+
+def carddav_memory_shapes():
+    """Four shapes that each exhausted the 128 MiB limit before the bound: a property named many times, a
+    principal-match that returns a whole book, a single very large card, and reports that wait for a place while a
+    second member of another organization must still be answered promptly."""
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    wait_for_contacts()
+    book = "10000000-0000-4000-8000-0000000000aa"   # org-second, 600 cards near the size limit
+    # 1. A property named many times is answered once, not multiplied until it fills the limit.
+    repeated = query(text_filter("FN", "Huge"), prop="<getetag/>" + "<C:address-data/>" * 500)
+    _, body = device("REPORT", f"books/{book}/", repeated, books=[book], org="org-second", Depth="1",
+                     expected=(207,), timeout=120)
+    assert len(body) < 4 * 1024 * 1024, f"repeated names were not de-duplicated ({len(body)} bytes)"
+    # 3. A single very large card with its data named many times stays within the limit.
+    listing = responses(device("PROPFIND", f"books/{book}/", props("<getetag/>"), books=[book], org="org-second",
+                               Depth="1", timeout=60)[1])
+    one = next(href for href in listing if href.endswith(".vcf")).rsplit("/", 1)[1]
+    device("PROPFIND", f"books/{book}/{one}", props("<getetag/>" + "<C:address-data/>" * 2000),
+           books=[book], org="org-second", Depth="0", expected=(207,), timeout=60)
+    # 2. principal-match that returns every card of the owned book goes through the shared budget, not a
+    # per-request answer with no common limit. The device's identity owns this book, so owner-members applies.
+    match_report = ('<D:principal-match xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">'
+                    '<D:principal-property><D:owner/></D:principal-property>'
+                    '<D:prop><D:getetag/><C:address-data/></D:prop></D:principal-match>')
+    def match_all(_):
+        return device("REPORT", f"books/{book}/", match_report, books=[book], org="org-second", Depth="1",
+                      expected=(207, 503), timeout=120)[0]
+    with ThreadPoolExecutor(48) as pool:
+        list(pool.map(match_all, range(48)))
+    # 4. While one member's reports wait for a place, a second member of another organization is answered promptly.
+    other = new_book("second member")
+    heavy = query(text_filter("FN", "Huge"), prop="<getetag/><C:address-data/>")
+    def wait_heavy(_):
+        return device("REPORT", f"books/{book}/", heavy, books=[book], org="org-second", Depth="1",
+                      expected=(207, 503), timeout=120)[0]
+    pool = ThreadPoolExecutor(8)
+    busy = [pool.submit(wait_heavy, i) for i in range(8)]
+    time.sleep(0.3)
+    start = time.monotonic()
+    device("PROPFIND", f"books/{other}/", props("<getetag/>"), books=[other], Depth="0", expected=(207,), timeout=15)
+    elapsed = time.monotonic() - start
+    assert elapsed < 2.0, f"a second member waited {elapsed:.1f}s while another's reports held the pool"
+    for answer in busy:
+        answer.result()
+    pool.shutdown()
+    # 5. A home listing of 32 books with the property set at the entrance limit (64 distinct unknown names in a
+    # 256-character namespace, plain and fully escaped) stays within the limit; a set over the limit is refused.
+    shelf = [new_book(f"home-budget {i}") for i in range(32)]
+    def home_report(ns, count):
+        names = "".join(f"<z:p{i}/>" for i in range(count))
+        return f'<propfind xmlns="DAV:" xmlns:z="{ns}"><prop>{names}</prop></propfind>'
+    for ns in ("urn:example:" + "n" * 244, "urn:" + "&amp;" * 50):
+        device("PROPFIND", "books/", home_report(ns, 64), books=shelf, Depth="1", expected=(207,), timeout=60)
+    device("PROPFIND", "books/", home_report("urn:x", 65), books=shelf, Depth="1", expected=(400,), timeout=30)
+    print("PASS repeated names, principal-match, a single large card, a waiting burst and a 32-book home listing stay within 128 MiB")
+
 def consent_error(provider, kind):
     return consent(provider, kind, expected=409)["code"]
 
@@ -1814,7 +1906,7 @@ elif sys.argv[1] == "guided_import":
     guided_import()
 elif sys.argv[1] == "source_prepare":
     source_prepare(*sys.argv[2:])
-elif sys.argv[1] in ("settings_admin", "personal_book", "direct_import", "direct_import_restart", "direct_import_complete", "direct_import_fair", "carddav_hostile", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
+elif sys.argv[1] in ("settings_admin", "personal_book", "direct_import", "direct_import_restart", "direct_import_complete", "direct_import_fair", "carddav_hostile", "carddav_memory", "carddav_memory_shapes", "legacy_books", "sharing_manage", "sharing_roles", "book_delete", "sharing_before", "sharing_after",
         "carddav_options", "carddav_properties", "carddav_conditions", "carddav_preconditions", "carddav_vcard",
         "carddav_query", "carddav_copy_move", "carddav_expand", "carddav_acl", "carddav_adversarial"):
     globals()[sys.argv[1]]()
