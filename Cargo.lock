@@ -586,12 +586,15 @@ dependencies = [
 
 [[package]]
 name = "fuzzypeanut-sdk"
-version = "0.1.1"
-source = "git+https://github.com/fuzzypeanut/fuzzypeanut?rev=8250f10bafd58a64722a66952474b5c44505719a#8250f10bafd58a64722a66952474b5c44505719a"
+version = "0.1.2"
+source = "git+https://github.com/fuzzypeanut/fuzzypeanut?rev=3856585237667eb51fcf155b4a47f934b28a7d50#3856585237667eb51fcf155b4a47f934b28a7d50"
 dependencies = [
+ "base64 0.22.1",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

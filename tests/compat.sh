@@ -22,12 +22,19 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/fp-contacts-compat.XXXXXXXX")
 tag="fp-contacts-compat-$(basename "$work" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
 built=()
 cleanup() {
-    if ((${#built[@]})); then docker image rm "${built[@]}" >/dev/null 2>&1 || true; fi
+    if ((${#built[@]})); then docker image rm --no-prune "${built[@]}" >/dev/null 2>&1 || true; fi
     rm -rf -- "$work" 2>/dev/null || docker run --rm --network none -v "$work:/work" --entrypoint sh "$rust" -c 'rm -rf /work/* /work/.[!.]*' || true
     rm -rf -- "$work" 2>/dev/null || true
 }
 trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
+# Runs one image build without its output. A build that fails shows the last 60 lines.
+build() {
+    docker build "$@" >"$work/build.log" 2>&1 && return
+    echo "FAIL docker build $*. Its last lines:"
+    tail -n 60 "$work/build.log"
+    return 1
+}
 usage() { echo "usage: bash tests/compat.sh [pinned|latest] [service|browser]" >&2; exit 2; }
 case "$suites" in all|service|browser) ;; *) usage ;; esac
 [[ -n "$rust" ]] || { echo "FAIL could not read the Rust build image from Dockerfile"; exit 1; }
@@ -75,25 +82,25 @@ if [[ "$commit" != "$sdk_pin" ]]; then
     docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/cargo -v "$work/cargo-home:/cargo" -v "$work/src:/src" -w /src \
         "$rust" cargo update -q -p fuzzypeanut-sdk
 fi
-docker build -q -t "$tag-contacts" "$work/src" >/dev/null
+build -t "$tag-contacts" "$work/src"
 built+=("$tag-contacts")
-docker build -q --build-arg "FP_PLATFORM_COMMIT=$commit" -f "$work/src/Web.Dockerfile" -t "$tag-web" "$work/src" >/dev/null
+build --build-arg "FP_PLATFORM_COMMIT=$commit" -f "$work/src/Web.Dockerfile" -t "$tag-web" "$work/src"
 built+=("$tag-web")
 cid=$(docker create "$tag-web" none)
 docker cp "$cid:/dist/." "$work/dist/"
 docker rm "$cid" >/dev/null
 # A disposable Dockerfile copy bounds the platform build's parallelism without changing its release build.
 awk '{print} /^FROM .* AS .*$/ {print "ENV CARGO_BUILD_JOBS=4"}' "$work/platform/components/authorization/Dockerfile" >"$work/authorization.Dockerfile"
-docker build -q -f "$work/authorization.Dockerfile" -t "$tag-authorization" "$work/platform/components/authorization" >/dev/null
+build -f "$work/authorization.Dockerfile" -t "$tag-authorization" "$work/platform/components/authorization"
 built+=("$tag-authorization")
 echo "PASS built the Contacts service and module and the platform's Authorization at $commit"
 
 if [[ "$suites" == browser ]]; then
     step "Signed Contacts module in the Shell frontend"
-    docker build -q --target web --build-arg FP_GATEWAY_IMAGE=scratch -f "$work/platform/components/shell/Dockerfile" \
-        -t "$tag-shell" "$work/platform" >/dev/null
+    build --target web --build-arg FP_GATEWAY_IMAGE=scratch -f "$work/platform/components/shell/Dockerfile" \
+        -t "$tag-shell" "$work/platform"
     built+=("$tag-shell")
-    docker build -q -f "$work/platform/components/shell/tests/Dockerfile" -t "$tag-browser" "$work/platform/components/shell" >/dev/null
+    build -f "$work/platform/components/shell/tests/Dockerfile" -t "$tag-browser" "$work/platform/components/shell"
     built+=("$tag-browser")
     FP_CONTACTS_SIGNED_BROWSER=1 FP_TEST_SHELL_WEB_IMAGE="$tag-shell" FP_TEST_BROWSER_IMAGE="$tag-browser" \
         FP_PLATFORM_DIR="$work/platform" FP_TEST_CONTACTS_IMAGE="$tag-contacts" \
@@ -109,13 +116,13 @@ base=$(git -C "$work/base-repo" rev-parse FETCH_HEAD)
 mkdir "$work/base"
 if git -C "$work/base-repo" cat-file -e FETCH_HEAD:compat/suite.json 2>/dev/null; then
     git -C "$work/base-repo" archive FETCH_HEAD | tar -x -C "$work/base"
-    docker build -q -t "$tag-base" "$work/base" >/dev/null
+    build -t "$tag-base" "$work/base"
 else
     # main still has the platform layout it was split with: build it next to the platform's Rust SDK.
     mkdir -p "$work/base/components/contacts-starter"
     git -C "$work/base-repo" archive FETCH_HEAD | tar -x -C "$work/base/components/contacts-starter"
     cp -a "$work/platform/components/sdk-rust" "$work/base/components/sdk-rust"
-    docker build -q -f "$work/base/components/contacts-starter/Dockerfile" -t "$tag-base" "$work/base" >/dev/null
+    build -f "$work/base/components/contacts-starter/Dockerfile" -t "$tag-base" "$work/base"
 fi
 built+=("$tag-base")
 echo "PASS built the previous Contacts release from main at $base"
@@ -123,7 +130,7 @@ export FP_PLATFORM_DIR="$work/platform" FP_TEST_CONTACTS_IMAGE="$tag-contacts" F
     FP_TEST_DIST="$work/dist"
 
 step "Rust unit tests"
-docker build -q --target test "$work/src" >/dev/null
+build --target test "$work/src"
 echo "PASS Contacts unit tests with the SDK at $commit"
 
 step "Signed manifest against the platform's schema"

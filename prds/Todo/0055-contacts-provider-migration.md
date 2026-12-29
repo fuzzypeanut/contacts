@@ -1,6 +1,6 @@
 # Follow-up PRD — Direct Contacts migration
 
-Status: **Open.** All three direct imports are implemented and tested with synthetic sources. Two things are missing: [an import on an installed platform](#still-open), which needs no owner, and [the checks with real accounts](#owner-checks-still-open), which only the owner can do.
+Status: **Open.** All three direct imports are implemented and tested with synthetic sources. A CardDAV import has also run on installed platforms with Compose and Helm. What is missing are [the checks with real accounts](#owner-checks-still-open), which only the owner can do, and [two smaller points](#still-open) that are left for after 1.0.
 
 The owner froze Contacts feature expansion at `1.0.0-dev.19` for PRD 0005 and assigned direct Google People API, Microsoft Graph and remote CardDAV imports to this follow-up. The deployed file wizard remains the baseline. [Owner usability and migration scope](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/prd-dependencies.md#contacts-owner-usability-and-migration-review)
 
@@ -44,7 +44,7 @@ With the settings work of PRD 0069 on the same branch, the integrated service su
 
 ### Direct imports
 
-`src/source.rs` implements all three direct imports, tested only against `tests/source_fixture.py`, a local HTTPS server that follows the published reply formats under the providers' real host names. No real provider was contacted. The [migration guide](../../migration.md#direct-imports) documents the behavior, limits and operator inputs. A source page becomes vCards for the existing import, so preview, confirmation, duplicate handling, access checks, source identifiers and receipts are the same code.
+`src/source.rs` implements all three direct imports. This repository tests them only against `tests/source_fixture.py`, a local HTTPS server that follows the published reply formats under the providers' real host names. No real provider was contacted. The [migration guide](../../migration.md#direct-imports) documents the behavior, limits and operator inputs. A source page becomes vCards for the existing import, so preview, confirmation, duplicate handling, access checks, source identifiers and receipts are the same code.
 
 | Requirement | Evidence with synthetic sources (the `direct_import` tests in tests/crud.py, unit tests in src/source.rs) | Open |
 |---|---|---|
@@ -52,7 +52,7 @@ With the settings work of PRD 0069 on the same branch, the integrated service su
 | Microsoft Graph | Default and selected folder, pagination, refused consent, continuation to a foreign origin denied | Entra registration and real accounts |
 | Remote CardDAV | Discovery, book selection, list and multiget, foreign redirect and home denied, private DNS answer denied, wrong password, cut listings, 1,500 contacts from Contacts' own server | A real HTTPS CardDAV server |
 | Safe, explicit migration | No write before confirmation, repeated import adds nothing, changed source flagged without touching a local edit, identifiers scoped to provider, account, record and destination book; the source saw only reads | Real sources |
-| Failures, isolation and operations | Licence refusal, expired and revoked credentials, interrupted pages, partial data, isolation between people and organizations, restart, access journal, no credential in the database or logs. On installed platforms, Compose and Helm: approval of the new inputs, network access on and off, restart, restore and rollback | An import, and its safe replay, on an installed platform with Compose and Helm; verified compatibility list |
+| Failures, isolation and operations | Licence refusal, expired and revoked credentials, interrupted pages, partial data, isolation between people and organizations, restart, access journal, no credential in the database or logs. On installed platforms, Compose and Helm: approval of the new inputs, network access on and off, restart, restore and rollback, and [an import with its failures](#import-on-an-installed-platform) | Verified compatibility list |
 
 On 2026-12-27, at commit `a42c6c4` with version `1.0.0-dev.31` on AMD64, `bash tests/compat.sh pinned service` passed. This commit includes the fixes from an independent review and its follow-up. `bash tests/scaffold.sh HEAD` passed at `29c1700`. At the earlier commit `95aed08`, `bash tools/licenses.sh` passed, and `tests/source-browser.mjs` passed in Chromium against the built module with a stubbed Shell context: selection, paging, retry, sign-in return, refusal and a narrow screen. The dependencies and web files have not changed since. At that point the signed Shell browser suites, Registry installation and Helm had not run with the direct imports.
 
@@ -101,9 +101,33 @@ All on 2026-12-28, Linux AMD64:
 - [Platform PR 268](https://github.com/fuzzypeanut/fuzzypeanut/pull/268) at `8250f10`: [the Compose upgrade](https://github.com/fuzzypeanut/fuzzypeanut/actions/runs/52313448468/job/161789554251) and [Helm](https://github.com/fuzzypeanut/fuzzypeanut/actions/runs/52313448468/job/161813053570) passed. The Contacts there is an earlier release that only declares the inputs. The tests measure whether its workload can reach a source. They do not import anything.
 - [Contacts PR 23](https://github.com/fuzzypeanut/contacts/pull/23) limits how much of the service one organization can use and drops a connection whose outcome could not be recorded. It is merged.
 
+#### Import on an installed platform
+
+The platform test `tools/installer/tests/contacts-migration-update.sh` installs the suite, updates to a Contacts release with new inputs and imports from a synthetic CardDAV server outside the installation, in the Shell and as a real member. All results are from 2026-12-28 and 2026-12-29, Linux AMD64.
+
+| Shown | Compose | Kubernetes (Helm on K3s) |
+|---|---|---|
+| Preview, import with groups, and a repeat that adds nothing. The source saw only reads | [Hosted](https://github.com/fuzzypeanut/fuzzypeanut/actions/runs/52409519280/job/162117791313) | [Hosted](https://github.com/fuzzypeanut/fuzzypeanut/actions/runs/52409519280/job/162129690304) |
+| Refused without an approved source or without network access. Access survives stop and start and a restore, and `off` closes it. Rollback returns the earlier release and approval | Same job | Same job |
+| Contacts' journal names the member, the source and the outcome of every use, without a credential or a contact | Same job | Same job |
+| Addresses that are not approved get 403 and receive no request, with the network open | Local | Local. A port that is not approved is closed by the network policy as well |
+| A second member can neither use nor close a connection, and sees neither private address book | Local | Local |
+| A page that breaks off imports nothing. A card the source leaves out is named. A password withdrawn at the source ends the connection | Local | Local |
+| After a restart of Contacts during a read, repeating the import completes it without duplicates | Local | Local |
+| The password of the source is in neither Contacts' log nor a dump of its database, and no photograph was stored | Local | Local |
+
+"Hosted" are the jobs of [platform PR 309](https://github.com/fuzzypeanut/fuzzypeanut/pull/309), with Contacts built from `466465883e95de7032812449f3f4ee2c1de22a02`. "Local" are runs on one machine with the suite's pin moved to Contacts `6802825bba`; the failure tests are not in the platform's main yet.
+
+The Kubernetes job is red: after all import steps had passed, a later step without imports failed at a fault of the platform's Registry (an update while Contacts is disabled). The local Compose results come from runs that stopped at faults of the test driver and of one new check, and were resumed there. The local Kubernetes run went through the import steps without interruption.
+
+Two properties are by design. A direct import leaves photographs out. Uses of a source are recorded in Contacts' own journal (`contact_source_access` and `contact_source_outcome`), not in the platform's Audit service.
+
 #### Still open
 
-No direct import has run on an installed platform. Every import so far ran in the test suites, against the real Contacts service but with Gateway fixtures. This needs a synthetic source that an installed Contacts can reach, on Compose and on Helm, and an import that is repeated without duplicates. No owner account is needed. Once the platform's own suite includes a Contacts with direct imports, `tools/installer/tests/contacts-migration-update.sh` there needs a new fixture anyway, because the update it tests will no longer add the inputs.
+For after 1.0, provisional:
+
+- An installed platform has imported only from CardDAV. Google and Microsoft ran in the test suites against synthetic providers. An installation can do the same without a change to Contacts: the approved list can pin the providers' real host names to a test server on port 443 with its own certificate authority. That test does not exist yet.
+- While the access is on, the network on Compose allows Contacts every outbound connection, and only Contacts itself keeps to the approved list. On Kubernetes the network policy admits public IPv4 addresses on port 443 and each pinned address on its own port. The platform's installation guide says so.
 
 #### Owner checks still open
 
