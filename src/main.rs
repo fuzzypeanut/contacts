@@ -11,6 +11,7 @@ mod profile;
 mod gallery;
 mod sharing;
 mod source;
+mod capacity;
 
 use profile::Profile;
 use std::{fs, net::SocketAddr, path::Path, sync::Arc};
@@ -47,6 +48,7 @@ struct App {
     principal: String,
     readiness: Ed25519KeyPair,
     sources: source::Sources,
+    capacity: capacity::Capacity,
 }
 
 #[derive(Deserialize)]
@@ -134,7 +136,12 @@ const REPLAY: Fault = Fault(StatusCode::CONFLICT, "REQUEST_CONFLICT", "This requ
 
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()}))).into_response()
+        let mut response =
+            (self.0, Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()}))).into_response();
+        if self.1 == capacity::BUSY.1 {
+            response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+        }
+        response
     }
 }
 impl From<sqlx::Error> for Fault {
@@ -421,7 +428,7 @@ async fn main() -> Result<()> {
     let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
     let state = Arc::new(App { db, authorization, principal: config.workload_identity, readiness: readiness_key,
-        sources: source::Sources::load() });
+        sources: source::Sources::load(), capacity: capacity::Capacity::new() });
     tokio::spawn(source::expire(state.clone()));
     let app = Router::new()
         .route(PATH, any(contacts).layer(DefaultBodyLimit::max(320 * 1024)))

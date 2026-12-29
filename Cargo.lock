@@ -486,6 +486,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "csv",
+ "futures-util",
  "fuzzypeanut-sdk",
  "ical",
  "icu_casemap",

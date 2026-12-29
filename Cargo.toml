@@ -15,6 +15,7 @@ ring = "=0.17.14"
 anyhow = "=1.0.102"
 axum = { version = "=0.8.8", features = ["json", "query"] }
 axum-server = { version = "=0.8.0", features = ["tls-rustls-no-provider"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 chrono = { version = "=0.4.44", default-features = false, features = ["clock", "serde"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 # Direct imports (PRD 0055) use the client the SDK already ships.
@@ -30,6 +31,9 @@ tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal"
 uuid = { version = "=1.21.0", features = ["serde", "v4"] }
 icu_casemap = "=2.4.0"
 icu_normalizer = "=2.4.0"
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["test-util"] }
 
 [profile.release]
 strip = true

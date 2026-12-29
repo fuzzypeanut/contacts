@@ -8,6 +8,7 @@ pub(crate) mod xml;
 use crate::{
     App, Claims, Fault, INVALID, MISSING, UNAUTHORIZED, UNAVAILABLE, actor,
     books::{self, Lock, Role},
+    capacity::{self, Room},
     checked_actor, exchange, vcard,
 };
 use axum::{
@@ -26,7 +27,8 @@ use sqlx::{PgConnection, types::Json as DbJson};
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 use xml::{
-    CARD_NS, DAV_NS, Element, XmlError, href, multistatus, need_privileges, status_response,
+    CARD_NS, DAV_NS, Element, XmlError, href, multistatus, multistatus_held, need_privileges,
+    status_response,
 };
 
 const PRIVATE: &str = "/api/v1/plugins/org.fuzzypeanut.contacts/dav/";
@@ -34,8 +36,9 @@ const DAV: &str = "1, 3, access-control, addressbook, sync-collection";
 const LIMIT: i64 = 1000;
 const CARD_LIMIT: i64 = 30;
 const MULTIGET_LIMIT: usize = 100;
-const REPORT_BYTES: usize = 3 * 1024 * 1024;
 const PAGE: i64 = 500;
+/// Cards are read in small batches so that one answer never holds a whole page of them at once.
+const CARD_PAGE: i64 = 16;
 const FIXED_ALLOW: &str = "OPTIONS, PROPFIND, REPORT";
 const BOOK_ALLOW: &str = "OPTIONS, PROPFIND, REPORT, PROPPATCH, ACL";
 const CARD_ALLOW: &str =
@@ -395,6 +398,7 @@ async fn page(
     book: &Book,
     after: &str,
     with_card: bool,
+    batch: i64,
 ) -> Outcome<Vec<Item>> {
     let sql = format!(
         "SELECT {} FROM contact WHERE organization=$1 AND actor=$2
@@ -407,7 +411,7 @@ async fn page(
         .bind(book.owner)
         .bind(book.id)
         .bind(after)
-        .bind(PAGE)
+        .bind(batch)
         .fetch_all(db)
         .await?)
 }
@@ -420,49 +424,91 @@ fn truncated(path: &str) -> String {
     )
 }
 
-/// The book's cards that match `filter`, at most `limit` of them. Truncation adds a 507 response for the book
-/// (RFC 6352 §8.6.2). Reading stops at the first card past the limit.
+/// The book's cards that match the filter, at most the result limit of them, bounded by the room: cards are read in
+/// small batches and each one is reserved before it is held. Truncation adds a 507 response for the book
+/// (RFC 6352 §8.6.2); when the room cannot hold the answer in the small lane it escalates so the answer is built again
+/// in the large lane, where it is cut instead.
 async fn members(
     db: &mut PgConnection,
     who: &Claims,
     book: &Book,
     wanted: &Wanted,
     filter: &Filter,
-    limit: Option<i64>,
-) -> Outcome<String> {
-    let maximum = if wanted.data.is_some() {
-        CARD_LIMIT
-    } else {
-        LIMIT
-    };
-    let limit = limit.unwrap_or(maximum).min(maximum);
+    results: Option<i64>,
+    room: &mut Room,
+) -> Result<String, Fault> {
+    let maximum = if wanted.data.is_some() { CARD_LIMIT } else { LIMIT };
+    let results = results.unwrap_or(maximum).min(maximum);
     let with_card = wanted.needs_card() || !filter.is_empty();
-    let (mut output, mut count, mut after, mut cut) = (String::new(), 0, String::new(), false);
+    let batch = if with_card { CARD_PAGE } else { PAGE };
+    let (mut output, mut count, mut after, mut cut) = (String::new(), 0i64, String::new(), false);
     'pages: loop {
-        let rows = page(db, who, book, &after, with_card).await?;
+        let rows = page(db, who, book, &after, with_card, batch).await.map_err(|_| UNAVAILABLE)?;
         for item in &rows {
             if !filter.is_empty()
                 && !filter.matches(&vcard::lines(&item.row, &item.uid, filter.mentions_photo()))
             {
                 continue;
             }
-            if count == limit || output.len() > REPORT_BYTES {
+            if count == results {
                 cut = true;
                 break 'pages;
             }
-            output.push_str(&props::response(
-                &card_resource(book, who, item, wanted),
-                wanted,
-            ));
+            let response = props::response(&card_resource(book, who, item, wanted), wanted);
+            if room.take(response.len()).is_err() {
+                cut = true;
+                break 'pages;
+            }
+            output.push_str(&response);
             count += 1;
         }
         match rows.last() {
-            Some(last) if rows.len() as i64 == PAGE => after = last.filename.clone(),
+            Some(last) if rows.len() as i64 == batch => after = last.filename.clone(),
             _ => break,
         }
     }
     if cut {
+        room.escalate()?;
         output.push_str(&truncated(&book.href()));
+    }
+    Ok(output)
+}
+
+/// The requested cards of a multiget, bounded by the room: they are read in small batches, and a card that does not
+/// fit is reported with its own 507 rather than its data (RFC 6352 §8.7). A full room in the small lane escalates so
+/// the answer is built again in the large lane.
+async fn multiget_emit(
+    app: &App,
+    who: &Claims,
+    book: &Book,
+    wanted: &Wanted,
+    hrefs: &[&str],
+    files: &[Option<&str>],
+    bytes: usize,
+) -> Result<String, Fault> {
+    let mut conn = app.db.acquire().await.map_err(|_| UNAVAILABLE)?;
+    let mut room = Room::new(bytes);
+    let mut output = String::new();
+    let pairs: Vec<(&str, Option<&str>)> = hrefs.iter().copied().zip(files.iter().copied()).collect();
+    for window in pairs.chunks(CARD_PAGE as usize) {
+        let needed: Vec<&str> = window.iter().filter_map(|(_, file)| *file).collect();
+        let found = items(&mut conn, who, book, &needed, wanted.needs_card()).await.map_err(|_| UNAVAILABLE)?;
+        for (path, file) in window {
+            let piece = match file.and_then(|file| found.get(file)) {
+                Some(item) => props::response(&card_resource(book, who, item, wanted), wanted),
+                None => status_response(path, StatusCode::NOT_FOUND, None),
+            };
+            if room.take(piece.len()).is_err() {
+                room.escalate()?;
+                output.push_str(&status_response(
+                    path,
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    Some("<D:number-of-matches-within-limits/>"),
+                ));
+            } else {
+                output.push_str(&piece);
+            }
+        }
     }
     Ok(output)
 }
@@ -680,13 +726,31 @@ async fn collection(
         "PROPFIND" => {
             let depth = propfind_depth(request.headers)?;
             let wanted = propfind(request.bytes)?;
-            let mut output = props::response(&book_resource(db, request.who, book).await?, &wanted);
-            if depth == 1 {
-                output.push_str(
-                    &members(db, request.who, book, &wanted, &Filter::default(), None).await?,
-                );
+            if depth != 1 {
+                let output = props::response(&book_resource(db, request.who, book).await?, &wanted);
+                return Ok(multistatus(&output));
             }
-            Ok(multistatus(&output))
+            let who = request.who;
+            let empty = Filter::default();
+            let (app, wanted, empty) = (request.app, &wanted, &empty);
+            let (content, slot) = app
+                .capacity
+                .measured(who.sub, move |bytes| {
+                    Box::pin(async move {
+                        let mut conn = app.db.acquire().await.map_err(|_| UNAVAILABLE)?;
+                        let mut room = Room::new(bytes);
+                        let prefix = props::response(
+                            &book_resource(&mut conn, who, book).await.map_err(|_| UNAVAILABLE)?,
+                            wanted,
+                        );
+                        let _ = room.take(prefix.len());
+                        let mut output = prefix;
+                        output.push_str(&members(&mut conn, who, book, wanted, empty, None, &mut room).await?);
+                        Ok(output)
+                    })
+                })
+                .await?;
+            Ok(multistatus_held(content, slot))
         }
         "REPORT" => {
             let resource = book_resource(db, request.who, book).await?;
@@ -1162,26 +1226,39 @@ async fn report(
         (CARD_NS, "addressbook-query", Some(book)) => {
             let wanted = Wanted::within(Some(&tree))?;
             let filter = Filter::parse(tree.child(CARD_NS, "filter"))?;
-            let limit = nresults(&tree, CARD_NS)?;
+            let results = nresults(&tree, CARD_NS)?;
             let depth = match header(request.headers, "depth")? {
                 None | Some("0") => 0,
                 Some("1" | "infinity") => 1,
                 Some(_) => return Err(invalid()),
             };
-            let output = match found {
+            match found {
                 // Depth 0 on a card examines that card; on the collection it examines only the collection, which
                 // is not an address object.
                 Some(found) => {
-                    if filter.matches(&vcard::lines(&found.row, &found.uid, filter.mentions_photo())) {
+                    let output = if filter.matches(&vcard::lines(&found.row, &found.uid, filter.mentions_photo())) {
                         props::response(&card_resource(book, who, found, &wanted), &wanted)
                     } else {
                         String::new()
-                    }
+                    };
+                    Ok(multistatus(&output))
                 }
-                None if depth == 0 => String::new(),
-                None => members(db, who, book, &wanted, &filter, limit).await?,
-            };
-            Ok(multistatus(&output))
+                None if depth == 0 => Ok(multistatus("")),
+                None => {
+                    let (app, wanted, filter) = (request.app, &wanted, &filter);
+                    let (content, slot) = app
+                        .capacity
+                        .measured(who.sub, move |bytes| {
+                            Box::pin(async move {
+                                let mut conn = app.db.acquire().await.map_err(|_| UNAVAILABLE)?;
+                                let mut room = Room::new(bytes);
+                                members(&mut conn, who, book, wanted, filter, results, &mut room).await
+                            })
+                        })
+                        .await?;
+                    Ok(multistatus_held(content, slot))
+                }
+            }
         }
         (CARD_NS, "addressbook-multiget", Some(book)) => {
             let wanted = Wanted::within(Some(&tree))?;
@@ -1194,21 +1271,26 @@ async fn report(
                 .iter()
                 .map(|path| conditions::path_of(path).strip_prefix(base.as_str()).filter(|file| valid_file(file)))
                 .collect();
-            let requested: Vec<&str> = files.iter().flatten().copied().collect();
-            let found = items(db, who, book, &requested, wanted.needs_card()).await?;
-            let mut output = String::new();
-            for (path, file) in hrefs.iter().zip(files) {
-                match file.and_then(|file| found.get(file)) {
-                    Some(item) => output.push_str(&props::response(&card_resource(book, who, item, &wanted), &wanted)),
-                    None => output.push_str(&status_response(path, StatusCode::NOT_FOUND, None)),
-                }
-                if output.len() > REPORT_BYTES {
-                    return Err(condition(StatusCode::INSUFFICIENT_STORAGE, "<D:number-of-matches-within-limits/>"));
-                }
-            }
-            Ok(multistatus(&output))
+            let (app, wanted, hrefs, files) = (request.app, &wanted, &hrefs, &files);
+            let (content, slot) = app
+                .capacity
+                .measured(who.sub, move |bytes| {
+                    Box::pin(async move { multiget_emit(app, who, book, wanted, hrefs, files, bytes).await })
+                })
+                .await?;
+            Ok(multistatus_held(content, slot))
         }
-        (DAV_NS, "sync-collection", Some(book)) => sync(db, who, book, &tree).await,
+        (DAV_NS, "sync-collection", Some(book)) => {
+            let prep = sync_prep(db, who, book, &tree).await?;
+            let (app, prep) = (request.app, &prep);
+            let (content, slot) = app
+                .capacity
+                .measured(who.sub, move |bytes| {
+                    Box::pin(async move { sync_emit(app, who, book, prep, bytes).await })
+                })
+                .await?;
+            Ok(multistatus_held(content, slot))
+        }
         (DAV_NS, "expand-property", _) => Ok(multistatus(&props::expand(resource, &tree.children, 0)?)),
         (DAV_NS, "acl-principal-prop-set", _) => Err(denied(&resource.href, "read-acl")),
         (DAV_NS, "principal-search-property-set", _) => Ok((
@@ -1231,7 +1313,9 @@ async fn report(
                     match found {
                         _ if !owner || book.owner != who.sub => String::new(),
                         Some(found) => props::response(&card_resource(book, who, found, &wanted), &wanted),
-                        None => members(db, who, book, &wanted, &Filter::default(), None).await?,
+                        None => members(db, who, book, &wanted, &Filter::default(), None, &mut Room::new(capacity::LARGE))
+                            .await
+                            .map_err(DavError::Fault)?,
                     }
                 }
                 (None, Some(_), None) => String::new(),
@@ -1272,18 +1356,20 @@ async fn report(
 }
 
 /// RFC 6578 sync-collection: changes since a token, oldest first, at most the limit per page.
-async fn sync(
-    db: &mut PgConnection,
-    who: &Claims,
-    book: &Book,
-    tree: &Element,
-) -> Outcome<Response> {
+/// What a sync-collection answer needs, read cheaply up front: the properties asked for, the changed resource names
+/// in counter order (never more than one over the count limit), the collection key and current version, and the
+/// counter the count limit stops at. Reading the names can refuse an unknown sync-token.
+struct SyncPrep {
+    wanted: Wanted,
+    page: Vec<(String, bool, i64)>,
+    key: String,
+    version: i64,
+    next_by_count: i64,
+}
+
+async fn sync_prep(db: &mut PgConnection, who: &Claims, book: &Book, tree: &Element) -> Outcome<SyncPrep> {
     let wanted = Wanted::within(Some(tree))?;
-    let maximum = if wanted.data.is_some() {
-        CARD_LIMIT
-    } else {
-        LIMIT
-    };
+    let maximum = if wanted.data.is_some() { CARD_LIMIT } else { LIMIT };
     let limit = nresults(tree, DAV_NS)?.unwrap_or(maximum).min(maximum);
     let key = sync_key(who, book.owner, &book.name);
     let version = clock(db, who, book.owner, &book.name).await?;
@@ -1316,40 +1402,53 @@ async fn sync(
     .bind(limit + 1)
     .fetch_all(&mut *db)
     .await?;
-    let next = if changes.len() as i64 > limit {
+    let next_by_count = if changes.len() as i64 > limit {
         changes[limit as usize - 1].2
     } else {
         version
     };
-    let page = &changes[..changes.len().min(limit as usize)];
-    let files: Vec<&str> = page
-        .iter()
-        .filter(|(_, deleted, _)| !deleted)
-        .map(|(file, _, _)| file.as_str())
-        .collect();
-    let found = items(db, who, book, &files, wanted.needs_card()).await?;
+    let page = changes.into_iter().take(limit as usize).collect();
+    Ok(SyncPrep { wanted, page, key, version, next_by_count })
+}
+
+/// Emit a sync-collection answer within the room: the changes are read in small batches and each response is reserved
+/// before it is held. A token covers only what was sent, so a cut answer continues from where it stopped. A full room
+/// in the small lane escalates so the answer is built again in the large lane, where it is cut instead.
+async fn sync_emit(app: &App, who: &Claims, book: &Book, prep: &SyncPrep, bytes: usize) -> Result<String, Fault> {
+    let mut conn = app.db.acquire().await.map_err(|_| UNAVAILABLE)?;
+    let mut room = Room::new(bytes);
     let mut output = String::new();
-    for (file, removed, _) in page {
-        match found.get(file) {
-            Some(item) if !removed => output.push_str(&props::response(
-                &card_resource(book, who, item, &wanted),
-                &wanted,
-            )),
-            _ => output.push_str(&status_response(
-                &format!("{}{file}", book.href()),
-                StatusCode::NOT_FOUND,
-                None,
-            )),
+    let mut emitted = prep.version;
+    let mut cut = false;
+    'windows: for window in prep.page.chunks(CARD_PAGE as usize) {
+        let needed: Vec<&str> =
+            window.iter().filter(|(_, deleted, _)| !*deleted).map(|(file, _, _)| file.as_str()).collect();
+        let found = items(&mut conn, who, book, &needed, prep.wanted.needs_card()).await.map_err(|_| UNAVAILABLE)?;
+        for (file, removed, counter) in window {
+            let piece = match found.get(file) {
+                Some(item) if !removed => props::response(&card_resource(book, who, item, &prep.wanted), &prep.wanted),
+                _ => status_response(&format!("{}{file}", book.href()), StatusCode::NOT_FOUND, None),
+            };
+            if room.take(piece.len()).is_err() {
+                cut = true;
+                break 'windows;
+            }
+            output.push_str(&piece);
+            emitted = *counter;
         }
     }
-    if next < version {
+    let covered = if cut {
+        room.escalate()?;
         output.push_str(&truncated(&book.href()));
-    }
-    output.push_str(&format!(
-        "<D:sync-token>{}</D:sync-token>",
-        sync_value(&key, next)
-    ));
-    Ok(multistatus(&output))
+        emitted
+    } else if prep.next_by_count < prep.version {
+        output.push_str(&truncated(&book.href()));
+        prep.next_by_count
+    } else {
+        prep.version
+    };
+    output.push_str(&format!("<D:sync-token>{}</D:sync-token>", sync_value(&prep.key, covered)));
+    Ok(output)
 }
 
 #[cfg(test)]
