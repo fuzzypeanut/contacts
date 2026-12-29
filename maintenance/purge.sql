@@ -26,7 +26,7 @@ CREATE TABLE fp_retained.contacts_purge_grant (
 );
 REVOKE ALL ON ALL TABLES IN SCHEMA fp_retained FROM PUBLIC;
 
-CREATE FUNCTION fp_retained.purge(plan text, org text, plugin text, scope text)
+CREATE OR REPLACE FUNCTION fp_retained.purge(plan text, org text, plugin text, scope text)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     approved fp_retained.contacts_purge_grant%ROWTYPE;

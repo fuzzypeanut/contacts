@@ -11,7 +11,7 @@ postgres=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf71370
 name="fp-contacts-purge-$(date +%s)-$$"
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
-docker run -d --name "$name" --network none -e POSTGRES_PASSWORD=test "$postgres" -c fsync=off >/dev/null
+docker run -d --name "$name" --memory 512m --memory-swap 512m --network none -e POSTGRES_PASSWORD=test "$postgres" -c fsync=off >/dev/null
 psql() { docker exec -i -e PGPASSWORD=test "$name" psql -X -v ON_ERROR_STOP=1 -U postgres "$@"; }
 for _ in $(seq 1 180); do psql -q -c 'SELECT 1' >/dev/null 2>&1 && break; sleep 0.5; done
 # The runtime role the migrations revoke write access from, and the owned database.
@@ -104,3 +104,12 @@ grep -q 'purge organization must not be empty' "$err" || { echo 'FAIL wrong erro
 psql -t -A -d contacts -c "SELECT count(*) FROM contact_sharing_setting WHERE scope=''" | grep -qx 1     || { echo 'FAIL the server-wide singleton was affected' >&2; exit 1; }
 rm -f "$err"
 echo 'PASS an empty organization is refused and the server-wide singleton is untouched'
+
+# A new release updates the purge function in place (CREATE OR REPLACE), so an existing install keeps the
+# maintenance login's EXECUTE grant instead of losing it to a DROP.
+psql -q -d contacts -c "GRANT EXECUTE ON FUNCTION fp_retained.purge(text,text,text,text) TO contacts_r;"
+awk '/^CREATE OR REPLACE FUNCTION fp_retained.purge/,/^REVOKE ALL ON FUNCTION fp_retained.purge/' maintenance/purge.sql \
+    | psql -q -d contacts -f -
+psql -t -A -d contacts -c "SELECT has_function_privilege('contacts_r','fp_retained.purge(text,text,text,text)','EXECUTE')" \
+    | grep -qx t || { echo 'FAIL updating the purge function in place dropped the EXECUTE grant' >&2; exit 1; }
+echo 'PASS the purge function updates in place and keeps its grant'

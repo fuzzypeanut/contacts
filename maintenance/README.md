@@ -26,3 +26,10 @@ The worker purges the selected organization's live Contacts records, books,
 idempotency data, merges, import records and DAV history. It leaves platform
 audit and other owners' data in their respective services. Backup retention
 and credential retirement are separate release responsibilities.
+
+The empty scope is the server-wide singleton: its setting and its change
+journal (`contact_sharing_mutation` under the empty scope) are not an
+organization's data and are not removed by an organization purge. That change
+journal records the account that made each server-wide change, which may be an
+administrator who also belongs to a purged organization; that account identifier
+is retained here as a server-wide administrative record, not as organization data.
