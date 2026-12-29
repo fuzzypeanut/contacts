@@ -292,6 +292,39 @@ try {
   await page.getByRole('button',{name:'Delete contact',exact:true}).click()
   await page.getByRole('button',{name:'Confirm deletion',exact:true}).click()
   await page.getByText('No contacts yet.',{exact:true}).waitFor()
+  // What other people write is shown as text. Nothing in it becomes part of the page.
+  const markup = '<img src="x" onerror="window.injected=1"><script>window.injected=1</script>'
+  const control = await browser.newPage()
+  await control.setContent(markup)
+  await control.waitForFunction(() => window.injected === 1)
+  await control.close()
+  const onlyText = async (tab, place) => assert.deepEqual(await tab.evaluate(() => [window.injected ?? null,
+    document.querySelectorAll('img[src="x"]').length, [...document.scripts].filter(script => script.text === 'window.injected=1').length]),
+    [null, 0, 0], place + ' made elements of the text')
+  await page.getByRole('button',{name:'New contact',exact:true}).click()
+  await page.getByLabel('Display name',{exact:true}).fill(markup)
+  await page.getByLabel('Job title').fill(markup)
+  await page.getByLabel('Notes',{exact:true}).fill(markup)
+  await page.getByRole('button',{name:'Add postal address',exact:true}).click()
+  await page.getByLabel('Postal address 1',{exact:true}).fill(markup)
+  await page.getByRole('button',{name:'Save contact',exact:true}).click()
+  await page.getByRole('heading',{name:markup,exact:true}).waitFor()
+  await page.getByRole('button',{name:markup,exact:true}).waitFor()
+  assert.ok(await page.getByRole('region',{name:'Contact details'}).getByText(markup,{exact:true}).count() >= 4,
+    'the details show the name, the job title, the notes and the address as they were written')
+  await onlyText(page,'the list and the details of a contact')
+  await page.getByRole('button',{name:'Import or export',exact:true}).click()
+  await migration.getByLabel('Import CSV or vCard').setInputFiles({name:'strange.vcf',mimeType:'text/vcard',
+    buffer:Buffer.from(sourceCard(markup))})
+  await migration.getByRole('button',{name:'Preview import',exact:true}).click()
+  await migration.getByText(markup,{exact:true}).waitFor()
+  await onlyText(page,'the preview of an import')
+  await page.keyboard.press('Escape')
+  await migration.waitFor({state:'hidden'})
+  await page.getByRole('button',{name:'Delete contact',exact:true}).click()
+  await page.getByRole('button',{name:'Confirm deletion',exact:true}).click()
+  await page.getByText('No contacts yet.',{exact:true}).waitFor()
+  console.log('PASS markup in the name, job title, notes, address and an imported card of a contact stays text')
   assert.equal(failures.length,0)
   console.log('PASS Chromium opened signed Contacts, created, viewed, edited, reloaded and deleted a contact')
 } finally {
