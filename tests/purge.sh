@@ -89,3 +89,18 @@ psql -t -A -d contacts -c "SELECT count(*) FROM contact WHERE organization='org-
     || { echo 'FAIL org-b data changed despite the refusal' >&2; exit 1; }
 rm -f "$err"
 echo 'PASS a public table missing from the purge lists stops the purge before any delete'
+
+# An empty organization must be refused: with scope = org it would otherwise delete the server-wide singleton.
+psql -q -d contacts <<'SQL'
+INSERT INTO fp_retained.contacts_scope (organization,scope_id) VALUES ('','scope-empty');
+INSERT INTO fp_retained.contacts_purge_grant (plan_hash,organization,scope_id)
+    VALUES ('CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC','','scope-empty');
+SQL
+err=$(mktemp)
+if psql -d contacts -c "SELECT fp_retained.purge('CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC','','org.fuzzypeanut.contacts','scope-empty')" 2>"$err"; then
+    echo 'FAIL an empty organization was purged' >&2; exit 1
+fi
+grep -q 'purge organization must not be empty' "$err" || { echo 'FAIL wrong error for empty organization:' >&2; cat "$err" >&2; exit 1; }
+psql -t -A -d contacts -c "SELECT count(*) FROM contact_sharing_setting WHERE scope=''" | grep -qx 1     || { echo 'FAIL the server-wide singleton was affected' >&2; exit 1; }
+rm -f "$err"
+echo 'PASS an empty organization is refused and the server-wide singleton is untouched'

@@ -55,6 +55,11 @@ BEGIN
     IF plugin IS DISTINCT FROM 'org.fuzzypeanut.contacts' THEN
         RAISE EXCEPTION 'purge application denied';
     END IF;
+    -- An empty organization would match the server-wide singleton through a
+    -- scope-keyed table; it is never a real organization and is refused here.
+    IF org = '' THEN
+        RAISE EXCEPTION 'purge organization must not be empty';
+    END IF;
 
     SELECT * INTO approved FROM fp_retained.contacts_purge_grant
         WHERE plan_hash = plan FOR UPDATE;
